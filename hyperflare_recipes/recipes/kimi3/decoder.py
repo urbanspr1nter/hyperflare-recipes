@@ -20,6 +20,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedReduceScatter,
     PreparedRowToColAllToAll,
     _collective_reserve_sms,
+    _roce,
     row_shard_surfaces,
 )
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
@@ -689,7 +690,9 @@ class PreparedDecoder:
         pipeline_chunk = None
         reduce_step = None
         min_pipeline_tokens = 1024 if row_shard_prefill else 2048
+        # One RoCE runtime orders every exchange on the main stream, so prefill across hosts stays serial.
         if (mode == "prefill" and rs_runtime is not None and prefill_route_runtime is not None
+                and not _roce(rs_runtime)
                 and workspace is not None and workspace.overlap and tokens >= min_pipeline_tokens):
             half = tokens // 2
             step = half
@@ -786,19 +789,23 @@ class PreparedDecoder:
                 if kind == "dsa":
                     from hyperflare_recipes.recipes.kimi31.attention import PreparedDSA
                     attention_type, extra = PreparedDSA, dict(index_cache=pool.indexer_pages(index))
+                # Ranks on separate hosts share no page pools, and their one runtime gathers any row count.
                 attention = attention_type(w["attention"], source, metadata, pool.attention(index),
                     eps=config.mla_norm_eps, context=context,
-                    peers=None if context is None else context.peers[index], coordinator=coordinator,
-                    latents=next((r for r in latent_runtimes if tokens <= r.max_batch_size),
+                    peers=None if context is None or context.peers is None else context.peers[index],
+                    coordinator=coordinator,
+                    latents=next((r for r in latent_runtimes if _roce(r) or tokens <= r.max_batch_size),
                                  latent_runtimes[-1] if latent_runtimes else None), **extra, **kwargs)
             if "mlp" in w:
                 mlp_source = source if pipeline_chunk is None else source[:pipeline_chunk]
                 mlp = PreparedMLP(w["mlp"], mlp_source, session=session, name=prefix + ".mlp", workspace=workspace,
                     examples=examples)
             else:
+                # Without a fused decode route exchange, as across hosts, every row count gathers the pair.
                 mlp = PreparedLatentMoE(w, source, config, weights.shard, runtime=runtime,
                     router_runtime=router_runtime, route_runtime=route_runtime if mode != "prefill" else None,
-                    prefill_route_runtime=prefill_route_runtime if (mode == "prefill" or tokens > ROUTE_ROWS) else None,
+                    prefill_route_runtime=prefill_route_runtime if (
+                        mode == "prefill" or tokens > ROUTE_ROWS or route_runtime is None) else None,
                     coordinator=coordinator, session=session, name=prefix + ".moe", workspace=workspace, storage=buffers,
                     examples=examples, chunk_rows=pipeline_chunk, row_shard_prefill=self.row_shard_prefill,
                     expert_rs_runtime=rs_runtime if self.row_shard_prefill else None, split_moe=use_split_moe,

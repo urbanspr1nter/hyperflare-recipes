@@ -180,6 +180,23 @@ def _accepts_keyword(fn, name: str) -> bool:
     )
 
 
+# Zero addends that stand in for the residual while RoCE reductions are prepared, by device and shape.
+_ZERO_ADDENDS = {}
+
+
+def _zero_addend(source):
+    """The zero addend that prepared reductions of `source`'s shape share.
+
+    Preparation only reads it, and a traced forward passes its own addend. One reduction per layer
+    and prefill capacity would otherwise each hold a full activation of zeros.
+    """
+    key = (source.device, tuple(source.shape), source.dtype)
+    value = _ZERO_ADDENDS.get(key)
+    if value is None:
+        value = _ZERO_ADDENDS[key] = torch.zeros_like(source)
+    return value
+
+
 def _roce_supports_addend(runtime, source) -> bool:
     """True when this RoCE runtime fuses ``addend`` in-kernel for ``source``."""
     if not _accepts_keyword(getattr(runtime, "all_reduce", None), "addend"):
@@ -200,11 +217,11 @@ def _roce_supports_addend(runtime, source) -> bool:
     return True
 
 
-def _roce_plan(runtime, coordinator, surface):
+def _roce_plan(runtime, coordinator, surface, dtype=torch.bfloat16):
     """One fixed RoCEnante plan; every operation's geometry is validated by the runtime at launch."""
     from b12x.comm import roce
 
-    query = roce.query_from_runtime(runtime, surface=surface, call={"dtypes": ("bfloat16",)},
+    query = roce.query_from_runtime(runtime, surface=surface, call={"dtypes": (str(dtype).removeprefix("torch."),)},
                                     topology="roce_rdma", peer_hosts=coordinator.hosts)
     return roce.plan(query, runtime=runtime)
 
@@ -446,7 +463,7 @@ class PreparedAllReduce:
             self.fused_addend = bool(has_addend and _roce_supports_addend(runtime, source))
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_reduce")
             group = runtime.group
-            zero_addend = torch.zeros_like(source) if self.fused_addend else None
+            zero_addend = _zero_addend(source) if self.fused_addend else None
 
             def prepare(state):
                 if zero_addend is not None and _accepts_keyword(getattr(state, "all_reduce", None), "addend"):
@@ -719,7 +736,7 @@ class PreparedReduceScatter:
 
     The reduced rows split into `world_size` equal shards and each rank keeps its own. The
     bootstrap owns the runtime, exchange group and coordinator; every participating rank declares
-    the same operation name and enters preparation together.
+    the same operation name and enters preparation together. RoCE also reduces FP32 rows.
     """
 
     def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False):
@@ -739,8 +756,8 @@ class PreparedReduceScatter:
             _OWNERS[self.handle] = self
             return
         if not self.fits(runtime, source, output):
-            raise ValueError("row reductions require contiguous BF16 16-byte packs dividing into"
-                             " this rank's shard within the runtime's capacity")
+            raise ValueError("row reductions require contiguous BF16 16-byte packs, or FP32 across RoCE,"
+                             " dividing into this rank's shard within the runtime's capacity")
         self.dma = _dma(runtime)
         island = _island_row_shard(runtime)
         self.pcie = self.dma or island
@@ -766,7 +783,7 @@ class PreparedReduceScatter:
             def prepare(state):
                 return pcie.owner_prepared_call(state, inp=source, out=output)
         else:
-            self.plan = _roce_plan(runtime, coordinator, "AllReduce.reduce_scatter")
+            self.plan = _roce_plan(runtime, coordinator, "AllReduce.reduce_scatter", source.dtype)
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
 
             def prepare(state):
@@ -786,7 +803,8 @@ class PreparedReduceScatter:
         row_bytes = source.numel() // max(rows, 1) * source.element_size()
         return (rows % world == 0
                 and tuple(output.shape) == (rows // world, *source.shape[1:])
-                and source.dtype is torch.bfloat16 and output.dtype is source.dtype
+                and (source.dtype is torch.bfloat16 or source.dtype is torch.float32 and _roce(runtime))
+                and output.dtype is source.dtype
                 and source.is_contiguous() and output.is_contiguous()
                 and row_bytes % 16 == 0
                 and 0 < source.numel() * source.element_size() <= _row_shard_capacity_bytes(runtime)
@@ -1776,9 +1794,14 @@ class PreparedAllReduceAdd:
         return residual
 
 
-def _gather_transport_view(tensor):
-    # Two BF16 transport lanes preserve every FP32 bit without conversion.
-    return tensor.view(torch.bfloat16) if tensor.dtype == torch.float32 else tensor
+def _gather_transport_view(tensor, *, roce=False):
+    # Two BF16 transport lanes preserve every FP32 bit without conversion. RoCE carries BF16 only, so
+    # E4M3 columns cross hosts as byte pairs.
+    if tensor.dtype == torch.float32:
+        return tensor.view(torch.bfloat16)
+    if roce and tensor.dtype == torch.float8_e4m3fn:
+        return tensor.view(torch.uint8).view(torch.bfloat16)
+    return tensor
 
 
 def _gather_columns(source, output, handle, gate=None):
@@ -1787,7 +1810,8 @@ def _gather_columns(source, output, handle, gate=None):
     if owner.dma:
         runtime.all_gather(source, out=output, plan=owner.plan)
         return
-    source, output = _gather_transport_view(source), _gather_transport_view(output)
+    source = _gather_transport_view(source, roce=owner.roce)
+    output = _gather_transport_view(output, roce=owner.roce)
     kwargs = {} if gate is None else {"gate": gate}
     if owner.roce:
         runtime.all_gather(source, dim=-1, out=output, plan=owner.plan, **kwargs)
@@ -2100,15 +2124,16 @@ class PreparedAllGather:
         if (source.ndim != 2 or source.dtype not in (torch.bfloat16, torch.float32, torch.float8_e4m3fn)
                 or output.dtype != source.dtype or not source.is_contiguous() or not output.is_contiguous()):
             raise ValueError("column gathers require contiguous matching BF16, FP32 or E4M3 matrices")
-        transport_source = _gather_transport_view(source)
-        transport_output = _gather_transport_view(output)
         self.roce = _roce(runtime)
+        if self.roce and source.shape[1] * source.element_size() % 16:
+            raise ValueError("RoCE gathers require column partitions of whole 16-byte packs")
+        transport_source = _gather_transport_view(source, roce=self.roce)
+        transport_output = _gather_transport_view(output, roce=self.roce)
         if self.roce:
             if (transport_source.dtype != torch.bfloat16
                     or transport_output.shape != (source.shape[0], transport_source.shape[1] * runtime.world_size)
-                    or transport_source.shape[1] * 2 % 16
                     or not 0 < transport_source.numel() * 2 <= runtime.max_gather_bytes):
-                raise ValueError("RoCE gathers require BF16 or FP32 column partitions within the byte capacity")
+                raise ValueError("RoCE gathers require BF16, FP32 or E4M3 column partitions within the byte capacity")
             self.gated = bool(has_gate and _accepts_keyword(getattr(runtime, "all_gather", None), "gate"))
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_gather")
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
@@ -2213,6 +2238,18 @@ def _fake_all_gather_varlen(source, counts, output, handle):
     pass
 
 
+@torch.library.custom_op("flare::all_gather_varlen_from", mutates_args=("output",))
+def _all_gather_varlen_from(source: torch.Tensor, counts: torch.Tensor, output: torch.Tensor, handle: int) -> None:
+    owner = _OWNERS[handle]
+    # The runtime copies a contribution held outside the output into this rank's row.
+    owner.runtime.all_gather_varlen(source, counts, out=output, plan=owner.plan)
+
+
+@_all_gather_varlen_from.register_fake
+def _fake_all_gather_varlen_from(source, counts, output, handle):
+    pass
+
+
 class PreparedVarlenGather:
     """Gather byte prefixes of every rank's row of `output` [world, capacity] to every rank.
 
@@ -2220,6 +2257,10 @@ class PreparedVarlenGather:
     tensor of each rank's bytes, a multiple of 16, holding the same values on every rank and free to
     change between replays. Row r then holds rank r's first counts[r] bytes on every rank; bytes
     past them keep their values. Operations sharing the runtime must execute serially on every rank.
+
+    A call may instead pass `source`, this rank's contiguous 16-byte-aligned contribution held outside
+    `output`, which the RoCEnante runtime copies into this rank's row. A forward compiled once for every
+    rank then needs no rank-dependent row address.
 
     `runtime` is a RoCEnante runtime across hosts. On one host it is a PCIe all-gather runtime created by
     create_varlen_gather_runtime, which admits two or four ranks.
@@ -2234,6 +2275,7 @@ class PreparedVarlenGather:
                 or counts.dtype != torch.int64 or output[0].numel() * output.element_size() % 16):
             raise ValueError("variable-length gathers require one contiguous 16-byte-multiple row per rank")
         self.runtime, self.output, self.counts = runtime, output, counts
+        self.roce = roce
         # A rank's own row is its source, so the gather leaves it in place.
         self.local_rank = ranks.index(dist.get_rank())
         self.source = output[self.local_rank]
@@ -2266,10 +2308,15 @@ class PreparedVarlenGather:
     def _release_examples(self):
         self.source = self.counts = self.output = None
 
-    def __call__(self, output=None, counts=None):
+    def __call__(self, output=None, counts=None, *, source=None):
         output = self.output if output is None else output
         counts = self.counts if counts is None else counts
-        _all_gather_varlen(output, counts, output, self.handle)
+        if source is None:
+            _all_gather_varlen(output, counts, output, self.handle)
+        elif not self.roce:
+            raise ValueError("a contribution held outside the output requires a RoCE runtime")
+        else:
+            _all_gather_varlen_from(source, counts, output, self.handle)
         return output
 
 def readiness_barrier(device, *, runtime, session, coordinator, name):

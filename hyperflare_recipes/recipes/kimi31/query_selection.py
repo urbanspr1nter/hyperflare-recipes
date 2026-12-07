@@ -8,7 +8,10 @@ import triton.language as tl
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
 from hyperflare_recipes.components.fp8_indexer import PreparedFP8Indexer
-from hyperflare_recipes.components.planar_index_history import PreparedPlanarIndexHistory, global_index_pages
+from hyperflare_recipes.components.planar_index_history import (
+    PAGE_BYTES, PreparedPlanarIndexHistory, global_index_pages,
+)
+from hyperflare_recipes.components.remote_history import PreparedRemoteIndexHistory
 
 from .dcp import PREFILL_ROWS, TOPK
 from ignition.preparation.tuning import register_finalizer
@@ -37,7 +40,8 @@ class PreparedQuerySelection:
     The selected-ID gather restores original query order and preserves each
     owner's selection order. Projection replicas and top-k ties still require
     numerical qualification; this decomposition does not promise bitwise
-    equivalence to a distributed candidate fold.
+    equivalence to a distributed candidate fold. Context ranks on separate hosts
+    gather the index history instead of reading shared pages, for every prefill size.
     """
 
     def __init__(self, query, weights, cache, metadata, shards, context, buffers, *,
@@ -45,11 +49,13 @@ class PreparedQuerySelection:
         from .indexer import SharedBuffers
 
         rows = query.shape[0]
-        if (rows < 2560 or query.shape != (rows, 4096) or query.dtype != torch.bfloat16
+        self.remote = getattr(context, "remote", False)
+        if (query.shape != (rows, 4096) or query.dtype != torch.bfloat16
                 or weights.shape != (rows, 32) or weights.dtype != torch.bfloat16
                 or query.stride(1) != 1 or weights.stride(1) != 1
                 or metadata.starts.numel() != 1 or context is None
-                or context.index_staging is None or context.index_records is None
+                or not self.remote and (rows < 2560 or context.index_staging is None)
+                or context.index_records is None
                 or context.index_columns is None or context.selections is None):
             raise ValueError("query-sharded indexing requires large single-request BF16 prefill and shared index storage")
         self.query, self.weights, self.metadata, self.shards = query, weights, metadata, shards
@@ -69,10 +75,16 @@ class PreparedQuerySelection:
             raise ValueError("query-sharded indexing requires one int32 column per global index page")
         self.pages = storage.buffer("pages", (1, history.shape[0]), torch.int32)
         self.cache_pages = cache.shape[0] // 2
-        self.history = PreparedPlanarIndexHistory(cache, metadata.page_table[0], self.end,
-            shards.index, context.index_staging.tensor.view(-1, 64 * 132), context.index_staging.addresses,
-            history, context.index_signals, runtime=context.stage_runtime, session=session,
-            coordinator=context.coordinator, name=name + ".history")
+        if self.remote:
+            self.history = PreparedRemoteIndexHistory(cache, metadata.page_table[0], self.end, shards.index,
+                storage.buffer("window", (shards.world, context.index_window // 64 * PAGE_BYTES), torch.uint8),
+                storage.buffer("counts", (shards.world,), torch.int64), history, runtime=context.records,
+                session=session, coordinator=context.coordinator, name=name + ".history")
+        else:
+            self.history = PreparedPlanarIndexHistory(cache, metadata.page_table[0], self.end,
+                shards.index, context.index_staging.tensor.view(-1, 64 * 132), context.index_staging.addresses,
+                history, context.index_signals, runtime=context.stage_runtime, session=session,
+                coordinator=context.coordinator, name=name + ".history")
         self.indexers = {}
         for begin in range(0, self.local_rows, PREFILL_ROWS):
             end = min(begin + PREFILL_ROWS, self.local_rows)
@@ -93,12 +105,16 @@ class PreparedQuerySelection:
         self.gather = PreparedAllGather(self.send,
             self.gathered.view(torch.bfloat16).view(self.local_rows, TOPK * shards.world * 2),
             runtime=context.selections, session=session, coordinator=context.coordinator,
-            name=name + ".selected", dependencies=(history, self.history.completed))
+            name=name + ".selected", dependencies=self._gather_dependencies(history))
 
         self.history.functional()
         self.gather.functional(session=session)
         self.page_columns = history.shape[0]
         register_finalizer(session, self._release_examples)
+
+    def _gather_dependencies(self, history):
+        # Shared pages release their stage through a completion signal; gathered history has none.
+        return (history,) if self.remote else (history, self.history.completed)
 
     def _release_examples(self):
         self.query = self.weights = self.metadata = self.end = self.local_query = self.local_weights = None
@@ -126,5 +142,5 @@ class PreparedQuerySelection:
                 pages.expand(end - begin, -1), lengths[begin:end], cache=history)
             local_selected[begin:end].copy_(selected)
         gathered = self.gather(local_selected.view(torch.bfloat16).view(self.local_rows, TOPK * 2),
-                              dependencies=(history, self.history.completed))
+                              dependencies=self._gather_dependencies(history))
         return gathered.view(torch.int32).view(self.local_rows * self.shards.world, TOPK)[:self.rows]

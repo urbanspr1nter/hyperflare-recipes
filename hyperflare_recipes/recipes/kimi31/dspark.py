@@ -15,7 +15,7 @@ from b12x.attention import dense_mla
 from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer
 
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
-from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
+from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, remote_exchange
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.linear import UnquantizedProjection
@@ -283,9 +283,20 @@ class DraftAttention(torch.nn.Module):
             name=name + ".block", workspace=workspace, lse=self.current_lse).functional(session=session, cache=None)
         lse_threads = 128 if self.shards.world in (4, 8) else 512
         lse_blocks = 64 if self.shards.world in (4, 8) else 8
+        staging = {}
+        if getattr(context, "remote", False):
+            def buffer(field, shape, dtype):
+                # Scratch holds every field at the capacity of its row buffers.
+                if field not in b:
+                    capacity = shape[0] // tokens * b["query"].shape[0]
+                    b[field] = torch.zeros((capacity, *shape[1:]), dtype=dtype, device=device)
+                return b[field][:shape[0]]
+
+            # Across hosts the combine exchanges head shards through the one RoCE runtime.
+            staging = remote_exchange(context.heads, self.shards.index, tokens, config.draft.heads, 512, buffer)
         self.combine = PreparedLseReduceScatter(self.history, self.history_lse, self.projected.attended,
             runtime=context.heads, session=session, coordinator=coordinator, name=name + ".combine",
-            threads=lse_threads, block_limit=lse_blocks).functional(session=session)
+            threads=lse_threads, block_limit=lse_blocks, **staging).functional(session=session)
         self.reduce = PreparedAllReduce(scratch.projection["output"][:tokens], scratch.output,
             runtime=runtime, session=session, coordinator=coordinator, name=name + ".reduce").functional(session=session)
         self.projected.functional(session=session)

@@ -9,12 +9,13 @@ import torch
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
-@pytest.mark.parametrize("world", [2, 4])
-def test_each_rank_merges_its_head_shard_from_every_ranks_partial(world):
+# Sixteen ranks of 96 heads pack 15 * 6 * 514 BF16 values, which zeros pad to whole 16-byte transport packs.
+@pytest.mark.parametrize("world,heads", [(2, 64), (4, 64), (8, 96), (16, 96)])
+def test_each_rank_merges_its_head_shard_from_every_ranks_partial(world, heads):
     from hyperflare_recipes.components.head_exchange import merge, pack, pack_width
 
     torch.manual_seed(world)
-    rows, heads, dim = 5, 64, 512
+    rows, dim = 5, 512
     local = heads // world
     partials = [torch.randn(rows, heads, dim, device="cuda").bfloat16() for _ in range(world)]
     lses = [torch.randn(rows, heads, device="cuda") * 4 for _ in range(world)]

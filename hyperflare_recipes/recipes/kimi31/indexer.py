@@ -192,7 +192,9 @@ class PreparedDSAIndexer:
         selection_buffers = buffers.setdefault("selection", {})
         cache_pages = cache.view(-1, 64 * 132)
         self.cache, self.sharded = cache_pages, None
-        if mode == "prefill" and rows >= 2560:
+        # Ranks on separate hosts gather the index history for every prefill graph: a candidate exchange
+        # would move 16 KiB per query row and rank, against 132 bytes per visible position.
+        if mode == "prefill" and (rows >= 2560 or getattr(context, "remote", False)):
             from .query_selection import PreparedQuerySelection
 
             self.sharded = PreparedQuerySelection(self.query, self.head_weights, cache_pages,

@@ -14,6 +14,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedAllGather,
     PreparedGatherShards,
     _island_row_shard,
+    _roce,
 )
 
 
@@ -169,6 +170,10 @@ class PreparedColumnPairGather:
         elif self.island:
             columns = first.shape[1] + 2 * second.shape[1]
             max_rows = (runtime.island_rs.max_elements // world) // columns if columns > 0 else 0
+        elif _roce(runtime):
+            # Across hosts the packed pair is one row-major gather within the runtime's byte capacity.
+            columns = first.shape[1] + 2 * second.shape[1]
+            max_rows = runtime.max_gather_bytes // (columns * 2) if columns > 0 else 0
         else:
             columns = runtime.heads_per_rank * runtime.query_head_dim
             max_rows = runtime.max_batch_size

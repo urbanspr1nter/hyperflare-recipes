@@ -1292,7 +1292,8 @@ override sampling defaults. Preserve assistant reasoning in conversation history
 
 The `kimi-k3.1-pro` alias selects
 [`moonshotai/Kimi-K3.1-Pro`](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)
-revision `d9e99b0792a5e93b78ea9bea62a68167e36ddd9e` on sixteen GPUs on one host.
+revision `d9e99b0792a5e93b78ea9bea62a68167e36ddd9e` on sixteen GPUs on one host, or with
+[one rank per host](#one-rank-per-host).
 The recipe supports token-interleaved context parallelism across those sixteen ranks.
 Its 93-layer decoder combines 69 KDA layers with 24 sparse latent-attention
 layers, attention residuals, latent SiTU experts, and the MoonViT image encoder.
@@ -1444,6 +1445,78 @@ With seven drafts, logical pages use 2,912,256 bytes per rank and continuation
 rows use 33,238,272 bytes, including KDA verification history and partial draft
 pages. Prefix snapshots preserve the complete draft history. Loading a draft
 core with `--mtp-draft-tokens 0` selects its ordinary generation graphs.
+
+### One rank per host
+
+Kimi K3.1 Pro also prepares with one rank per host over RoCEnante, on four, eight or sixteen hosts:
+`ignition export --ranks N --rendezvous ADDR:PORT` on rank zero and `ignition join` on each peer, as the
+[multi-host guide](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/multi-host.md)
+describes. Kimi K3 does not: its dense latent-attention prefill reads peer caches through CUDA IPC.
+
+Across hosts one RoCEnante runtime carries every exchange in rank-serial order on a switched fabric,
+and context parallelism spans every rank:
+
+- Hidden-state and expert reductions and the embedding, latent, vocabulary, draft-context and Markov
+  gathers use the components of the one-host recipe, bound to that runtime. Reductions sum BF16 partial
+  sums; a prefill chunk reduces as one pipelined two-shot.
+- Routed-expert layers gather each rank's latent-down and router shards as one packed row for every
+  row count and select experts with the prepared general router. The fused PCIe route exchange of
+  decode rows is not used.
+- Sparse-attention decode and verification gather E4M3 query heads as BF16 byte pairs and combine
+  partial outputs by weighted sums (`hyperflare_recipes/components/head_exchange.py`): the ranks gather
+  their FP32 LSEs, each weights its partials by its share of every head's mass, and a reduce-scatter
+  of the FP32 weighted partials over the heads leaves each rank its own head shard, rounded to BF16
+  once. Rows reduce in parts of at most a quarter of the runtime's one-shot capacity. The result
+  equals the merge of all-gathered head packs, which carry fifteen times the bytes at sixteen ranks
+  and remain for rows whose weighted partials exceed the reduce-scatter's capacity. The draft's
+  attention combines the same way. Candidate selection uses the replicated fold.
+- Every prefill graph gathers the request's visible index keys and latent records from every rank
+  (`hyperflare_recipes/components/remote_history.py`), one variable-length gather per window of
+  `INDEX_WINDOW` local index keys and `RECORD_WINDOW` local records
+  (`hyperflare_recipes/recipes/kimi31/dcp.py`). Each rank scores its share of the chunk's queries over
+  the gathered index history, the ranks gather the selected positions, and attention addresses the
+  gathered records in place. Every window of the prepared context gathers in every prefill graph, so
+  a larger `--context` adds empty gathers to each sparse-attention layer.
+- Collectives do not overlap local work on the auxiliary stream. Pipelined prefill halves,
+  `--row-shard-prefill`, `--enable-offload`, a `--dcp-size` below the rank count, `--roce-ring` and
+  `--roce-chain` are rejected or unavailable.
+
+A speculative draft must lie in the checkpoint directory as `dspark/` (or `dflash2/` for DFlash2),
+because peers read checkpoints only through rank zero. Pass that directory as `MODEL`: a directory of
+links to the snapshot's files beside the draft directory resolves to this recipe and keeps the
+snapshot's placement.
+
+Resources on DGX Sparks. A GB10 shares 121.7 GiB between the host and the GPU, and a rank holds 86 GiB of
+weights with `--online-mxfp8`. During export rank zero also assembles every rank's executables and
+receives every rank's payload, and needs about 10 GiB more host memory than its peers at that point.
+`--speculative-graph-budget 16` (47 graphs in place of 78 at `--max-concurrency 4
+--speculative-token-capacity 32`) and `--transfer-streams 2` (30 inbound streams in place of 120) keep
+rank zero above 7 GiB of available memory through the export. Serving sizes its KV pages from the
+memory that remains; `flare run --memory-limit=-12G` on every rank leaves each host about 12 GiB and
+7.6 million KV tokens.
+
+Qualification. Exercised on sixteen DGX Sparks (SM121) on two switches joined by an uplink, one RoCE
+rail per peer, with the complete checkpoint and the DSpark preview draft carried in `dspark/`: export
+with compiled forwards, default kernel tuning, `--max-concurrency 4 --speculative-token-capacity 32
+--speculative-graph-budget 16 --online-mxfp8 --transfer-streams 2` (47 graphs, 38 forwards, 88
+minutes, 53 of them loading weights through rank zero), and manual serving with `flare run` on every
+host. Measured through the HTTP API with the recipe's default sampling and low reasoning effort:
+single-request decode of 18 to 24 tokens per second with 1.8 to 2.8 tokens per speculative round, 23
+tokens per second across two requests and 30 across four, cold prefill of 115 to 123 tokens per
+second at 21,000 to 302,000 prompt tokens, five of five planted facts retrieved from prompts of
+30,920, 119,516 and 302,602 tokens, 58 of 60 questions of a GSM8K subset, and correct tool calls,
+JSON output, reasoning separation and three-image input. The next token's top-20 log-probabilities
+differed between decode and prefill by at most 0.10 at 325 to 21,000 prompt tokens. A request's
+prefix-cache checkpoints each retain 16 to 19 KV pages beside the page per 2,048 tokens it fills, so
+300,000 prompt tokens with their checkpoints fill about 2,400 of the 3,754 pages; later requests
+evict them. Not exercised: prompts beyond 302,602 tokens with the complete checkpoint, DFlash2 and
+sliding-window DSpark drafts, prompt log-probabilities, four and eight hosts with the complete
+checkpoint, and hosts with two RoCE rails.
+A copy of the checkpoint reduced to its first eight decoder layers runs the same path on four and on
+sixteen Sparks in minutes and is how changes to this recipe are rehearsed.
+`tests/components/test_remote_history_roce_cuda.py` checks the gathered history, query heads,
+routed-expert pairs and both head exchanges on two to sixteen hosts, and
+`tests/components/test_head_exchange_roce_cuda.py` compares the head exchanges at decode sizes.
 
 ### DFlash2 proposals
 

@@ -232,6 +232,34 @@
     acceptance quality, and native core serving. Component and draft-body
     checks do not cover proposal sampling, verification, and acceptance together.
 
+[ ] Raise Kimi K3.1 prefill throughput with one rank per host. Sixteen DGX
+    Sparks prefill 115 to 122 tokens per second: about 0.45 s per decoder
+    layer for a 4096-token chunk. A RoCE reduction beyond the runtime's
+    one-shot capacity takes the pipelined path, which the head exchange
+    measured at about a hundred times the cost of parts within that capacity
+    at sixteen ranks; hidden-state and expert reductions of a prefill chunk
+    take that path. Measure which exchanges dominate a prefill graph, then
+    compare parts within the one-shot capacity, reduce-scatter into row shards
+    with a shard gather (--row-shard-prefill is rejected across hosts), and a
+    second RoCE rail.
+
+[ ] Qualify Kimi K3.1 Pro with one rank per host beyond 302,602 prompt tokens
+    with the complete checkpoint, and with DFlash2 and sliding-window DSpark
+    drafts and prompt log-probabilities. Every sparse layer of every prefill
+    graph gathers the whole visible history, 708 bytes per position, and
+    interleaves the index keys with a copy sized by the prepared context;
+    compare with gathering only the positions a chunk adds.
+
+[ ] Shorten the weight load of a sixteen-host Kimi K3.1 export. Peers receive
+    about 31 MB/s each with two transfer streams and 41 MB/s with eight
+    through rank zero's checkpoint server, which one interpreter thread
+    bounds; rank zero loads its own share in eleven minutes.
+
+[ ] Restore CoreStorage's transient-exit check in NVIDIA/hyperflare-inference
+    once recipe bootstraps and kernel tuning release their fixtures before each
+    transient scope exits and the allocator snapshot is stable during tuning.
+    The engine branch this recipe was exercised with disables the check.
+
 [ ] Compare Kimi K3.1 output-sharded latent prefill and staged history gathers
     against selected-record prefill. Validate dynamic KV peer mappings through
     fresh core export and native loading. See model-preparation.md.

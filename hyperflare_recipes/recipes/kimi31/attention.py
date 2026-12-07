@@ -9,11 +9,12 @@ import torch
 from b12x.attention import dense_mla
 
 from hyperflare_recipes.components.collectives import ConcurrentAllGather, PreparedAllGather
-from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
+from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, remote_exchange
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.peer_record_gather import PreparedPeerRecordGather
 from hyperflare_recipes.components.interleaved_history import PreparedInterleavedHistory
 from hyperflare_recipes.components.prefill_record_stage import PreparedPrefillRecordStage
+from hyperflare_recipes.components.remote_history import PreparedRemoteHistory
 from hyperflare_recipes.recipes.kimi3.attention import (
     FP8,
     MLAProjectionOutput,
@@ -52,7 +53,8 @@ class PreparedDSA(PreparedMLAProjection):
 
     Decode and verification gather absorbed query heads and combine local selected-record
     partials by their LSE. Single-request prefill keeps local heads and reuses staged
-    logical records whenever its visible history fits in the attention workspace.
+    logical records whenever its visible history fits in the attention workspace. Context ranks
+    on separate hosts gather the visible history of every prefill graph instead of reading peer caches.
     """
 
     def __init__(self, weights, source, metadata, cache, *, index_cache, eps, mode, session, name, workspace,
@@ -72,17 +74,27 @@ class PreparedDSA(PreparedMLAProjection):
             buffers=buffers.setdefault("index", {}), latent_cache=cache)
         self.slots = self.buffer("cache_slots", dtype=torch.int64)
         self.mode = mode
+        self.remote = getattr(context, "remote", False)
         self.history = None
-        if mode == "prefill" and source.shape[0] >= 2560:
-            if context.staging is None or context.staged_records is None or metadata.starts.numel() != 1:
+        if mode == "prefill" and (source.shape[0] >= 2560 or self.remote):
+            if (context.staging is None and not self.remote or context.staged_records is None
+                    or metadata.starts.numel() != 1):
                 raise ValueError("large sparse prefill requires fixed staging for one request's history")
             history_storage = SharedBuffers(buffers.setdefault("history", {}), source.device)
             self.history_end = history_storage.buffer("end", (1,), torch.int64)
             self.history_records = context.staged_records
-            self.history = PreparedInterleavedHistory(cache, metadata.page_table[0], self.history_end,
-                self.shards.index, context.staging.tensor.view(-1, RECORD_BYTES), context.staging.addresses,
-                self.history_records, context.stage_signals, runtime=context.stage_runtime,
-                session=session, coordinator=coordinator, name=name + ".history")
+            if self.remote:
+                world = self.shards.world
+                self.history = PreparedRemoteHistory(cache, metadata.page_table[0], self.history_end,
+                    self.shards.index,
+                    history_storage.buffer("window", (world, context.record_window * RECORD_BYTES), torch.uint8),
+                    history_storage.buffer("counts", (world,), torch.int64), runtime=context.records,
+                    session=session, coordinator=coordinator, name=name + ".history")
+            else:
+                self.history = PreparedInterleavedHistory(cache, metadata.page_table[0], self.history_end,
+                    self.shards.index, context.staging.tensor.view(-1, RECORD_BYTES), context.staging.addresses,
+                    self.history_records, context.stage_signals, runtime=context.stage_runtime,
+                    session=session, coordinator=coordinator, name=name + ".history")
         self.reuse_records = (mode == "prefill" and self.history is None and
                               metadata.starts.numel() == 1 and len(self.indexer.bounds) > 1)
         self.slab_rows = max(end - start for start, end in self.indexer.bounds) * TOPK
@@ -114,7 +126,7 @@ class PreparedDSA(PreparedMLAProjection):
                 tuning.register_slots(choice, selector.merge)
                 part["local_slots"] = choice
             if mode == "prefill":
-                if peers is None or peers.shape != (self.shards.world,):
+                if not self.remote and (peers is None or peers.shape != (self.shards.world,)):
                     raise ValueError("Kimi sparse prefill requires every rank's latent-cache address")
                 if self.reuse_records:
                     declared = storage.buffer("record_slab", (self.slab_rows, RECORD_BYTES), FP8)
@@ -161,12 +173,17 @@ class PreparedDSA(PreparedMLAProjection):
                     kv_scale=constants.scale, q_scale=constants.scale)
                 lse_threads = 128 if self.shards.world in (4, 8) else 512
                 lse_blocks = 64 if self.shards.world in (4, 8) else 8
+                # Across hosts the combine exchanges head shards through the one RoCE runtime.
+                staging = (remote_exchange(context.heads, self.shards.index, rows, total, 512, storage.buffer)
+                           if self.remote else {})
                 part["combine"] = PreparedLseReduceScatter(partial, lse, self.attended,
                     runtime=context.heads, session=session, coordinator=context.coordinator, name=name + ".combine",
-                    threads=lse_threads, block_limit=lse_blocks)
+                    threads=lse_threads, block_limit=lse_blocks, **staging)
             self.parts[rows] = part
         self.query_overlap = None
-        if mode in ("decode", "verify") and len(self.parts) == 1 and workspace is not None and workspace.overlap:
+        # One RoCE runtime orders every exchange on the main stream, so no gather overlaps local work.
+        if (mode in ("decode", "verify") and len(self.parts) == 1 and workspace is not None and workspace.overlap
+                and not self.remote):
             part, = self.parts.values()
             q_rows = self.absorbed.shape[0]
             # Both candidate transports consume the joined query before reusing the channel.
@@ -285,7 +302,10 @@ class PreparedDSA(PreparedMLAProjection):
                 elif history is not None:
                     records = history
                     pages = slots.clamp_min(0)
-                    attention_deps = (self.history.completed,)
+                    if self.remote:
+                        pages = self.history.slots(pages)
+                    else:
+                        attention_deps = (self.history.completed,)
                 else:
                     records = part["gather"](owners, slots, counts)
                     pages = part["pages"]

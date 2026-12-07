@@ -237,13 +237,16 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     recipe = RECIPE if recipe is None else recipe
     if recipe.speculation is None and plan.speculation is not None:
         raise ValueError(f"{recipe.served_model_name} preparation does not support speculation")
-    if ranks is not None:
-        raise ValueError("Kimi K3 preparation requires GPUs on one host")
-    draft_checkpoint = None
+    draft_checkpoint = carried_draft = None
     if plan.speculation is not None:
         directory = DRAFT_DIRECTORY if draft_directory is None else draft_directory
         if (Path(snapshot) / directory).is_dir():
             draft_checkpoint = str(Path(snapshot) / directory)
+            carried_draft = directory
+        elif ranks is not None:
+            # Peers on other hosts read checkpoints only through rank zero, which serves this directory.
+            raise ValueError(f"Kimi speculation across hosts requires the draft checkpoint in {directory}/"
+                             " of the checkpoint directory")
         else:
             from huggingface_hub import snapshot_download
 
@@ -264,16 +267,19 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
         **prep_kwargs,
-        devices=tuple(range(plan.world_size)),
+        # With `ranks`, rank zero's multi-host rendezvous, each rank uses its own host's GPU 0.
+        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
+        hosts=None if ranks is None else ranks.hosts,
         benchmark_selection=plan.benchmark_selection,
         draft_checkpoint=draft_checkpoint,
+        draft_directory=carried_draft,
         sampling_defaults=recipe.sampling_defaults.as_dict(),
         frontend_template=str(Path(__file__).parent.parent / recipe.name / "assets" / "chat_template.jinja"),
     )
     if plan.world_size == 1:
         return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
-                         checkpoint=plan.checkpoint)
+                         ranks=ranks, checkpoint=plan.checkpoint)
 
 
 def usage(prepared):

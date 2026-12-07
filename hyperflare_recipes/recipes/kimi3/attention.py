@@ -83,6 +83,17 @@ def quantize_absorbed_with_rope(absorbed, rope):
     return out
 
 
+def latent_columns(latents, latent_width):
+    """BF16 columns of one rank's share of the query and KV latent rows, zero-padded to whole 16-byte packs.
+
+    A PCIe latent exchange is created for this width. A RoCEnante runtime carries any width, so there the
+    width follows from the padding of the rank's latent projection.
+    """
+    from hyperflare_recipes.components.collectives import _roce
+
+    return -(-(latent_width // latents.world_size) // 8) * 8 if _roce(latents) else latents.query_head_dim
+
+
 class MLAProjectionOutput(NamedTuple):
     query_norm: torch.Tensor
     latent: torch.Tensor
@@ -119,7 +130,7 @@ class PreparedMLAProjection:
         self.gated, self.rotary = gated, rotary
         self.heads, self.latent_width = heads, latent_width
         self.latent_world = 1 if latents is None else latents.world_size
-        self.latent_columns = None if latents is None else latents.query_head_dim
+        self.latent_columns = None if latents is None else latent_columns(latents, latent_width)
         self.eps = eps
         # Each rank projects only its query and KV latent rows beside its output gate, and the ranks gather the
         # latents, as vLLM's VLLM_KIMI_SHARD_QKV_A does: every rank keeps and reads a sixteenth of the latent
@@ -132,7 +143,7 @@ class PreparedMLAProjection:
             self.input = self.local[:, :latent_width]
             self.gate = self.local[:, latent_width:]
         else:
-            rows, width = latents.max_batch_size, latents.query_head_dim
+            rows, width = tokens, self.latent_columns
             self.input = buffer("input", latent_width)
             self.local = buffer("local", local_width, rows=rows)
             self.gate = self.local[:, width:]

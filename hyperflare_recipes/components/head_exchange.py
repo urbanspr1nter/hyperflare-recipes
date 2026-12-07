@@ -1,17 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Combine context-parallel attention across hosts by log-sum-exp, over a RoCE all-gather.
+"""Combine context-parallel attention across hosts by log-sum-exp, over RoCE collectives.
 
 Under decode context parallelism every rank attends all heads over its share of the
 context and keeps its own head shard of the combined result. Ranks on one host
-exchange shards through b12x's PCIe reduce-scatter. Ranks on separate hosts pack, per
-row, the partial outputs and natural-log LSEs of every other rank's head shard, in
-rank order without their own, and all-gather the packs. Each rank then merges its own
-shard from its local partial and the block each peer packed for it.
+exchange shards through b12x's PCIe reduce-scatter. Ranks on separate hosts use one of
+two exchanges.
 
-A pack row holds (W - 1) * H/W * D BF16 partial values, then (W - 1) * H/W FP32 LSEs
-stored as BF16 pairs.
+Packs: every rank packs, per row, the partial outputs and natural-log LSEs of every
+other rank's head shard, in rank order without their own, and all-gathers the packs.
+Each rank then merges its own shard from its local partial and the block each peer
+packed for it. A pack row holds (W - 1) * H/W * D BF16 partial values, then
+(W - 1) * H/W FP32 LSEs stored as BF16 pairs, then zeros up to a whole number of
+16-byte transport packs. Every rank receives every pack, W - 1 times the bytes it reads.
+
+Weighted sums: the ranks all-gather their LSEs alone, each weights its partials by its
+share of every head's combined mass, and a reduce-scatter over the heads sums the
+weighted partials and leaves each rank its own shard. A rank receives only its shard.
+The weighted partials cross as FP32 and round to BF16 once, after the sum, as a pack
+merge does. Rows reduce in parts of at most a quarter of the runtime's one-shot
+capacity: parts of more than half the capacity cost three times as much a row at
+sixteen ranks, and a reduce-scatter beyond the capacity takes the pipelined path at
+about a hundred times.
 """
 
 import torch
@@ -20,8 +31,9 @@ import triton.language as tl
 
 
 def pack_width(world, heads, head_dim):
-    """BF16 elements in one row's pack of `heads` total heads."""
-    return (world - 1) * (heads // world) * (head_dim + 2)
+    """BF16 elements in one row's pack of `heads` total heads, padded to whole 16-byte transport packs."""
+    elements = (world - 1) * (heads // world) * (head_dim + 2)
+    return -(-elements // 8) * 8
 
 
 @triton.jit
@@ -111,6 +123,50 @@ def merge(received, partial, lse, output, rank, world):
             DIM=dim, num_warps=4)
 
 
+def shares(lse, every):
+    """This rank's share of each head's combined mass, [rows, H] FP32.
+
+    `lse` [rows, H] is this rank's natural-log LSE and `every` [rows, W, H] every rank's, its own
+    included. A head no rank attended anything for has no mass, and every rank's share of it is zero.
+    """
+    largest = every.amax(dim=1)
+    base = torch.where(largest > -torch.inf, largest, torch.zeros_like(largest))
+    total = torch.exp(every - base.unsqueeze(1)).sum(dim=1)
+    return torch.where(total > 0, torch.exp(lse - base) / total, torch.zeros_like(total))
+
+
+def weigh(partial, share):
+    """`partial` [rows, H, D] weighted by `share` [rows, H], head-major: [H * rows, D] FP32."""
+    rows, heads, dim = partial.shape
+    share = share.unsqueeze(-1)
+    weighted = torch.where(share > 0, partial.to(torch.float32) * share, torch.zeros_like(share))
+    return weighted.transpose(0, 1).contiguous().view(heads * rows, dim)
+
+
+def sum_rows(runtime, heads, dim):
+    """Rows whose weighted FP32 partials one reduce-scatter sums within a quarter of the one-shot capacity."""
+    return max(1, runtime.max_size // 4 // (heads * dim * 4))
+
+
+def remote_exchange(runtime, rank, rows, heads, dim, buffer):
+    """Arguments selecting the exchange PreparedLseReduceScatter uses across hosts for `rows` rows.
+
+    `buffer(name, shape, dtype)` returns declaration storage of that shape. Weighted sums apply while
+    the runtime's reduce-scatter accepts one part of them, and packs otherwise.
+    """
+    from hyperflare_recipes.components.collectives import PreparedReduceScatter
+
+    world = runtime.world_size
+    weighted = buffer("lse_weighted", (heads * rows, dim), torch.float32)
+    shard = buffer("lse_shard", (heads // world * rows, dim), torch.float32)
+    part = min(rows, sum_rows(runtime, heads, dim))
+    if PreparedReduceScatter.fits(runtime, weighted[:heads * part], shard[:heads // world * part]):
+        return dict(sums=(buffer("lse_every", (rows, world * heads), torch.float32), weighted, shard))
+    width = pack_width(world, heads, dim)
+    return dict(rank=rank, staging=(buffer("lse_send", (rows, width), torch.bfloat16),
+                                    buffer("lse_received", (rows, world * width), torch.bfloat16)))
+
+
 def create_head_exchange(
     group,
     device,
@@ -175,19 +231,45 @@ class PreparedLseReduceScatter:
     channel must execute serially on every rank. Over RoCEnante, ranks all-gather
     the shards each peer keeps through `staging` (send [rows, width] and received
     [rows, W * width] BF16, from head_exchange.pack_width) and merge locally;
-    `rank` is this rank as a one-element device tensor.
+    `rank` is this rank as a one-element device tensor. With `sums` instead (every
+    rank's LSE [rows, W * heads], the weighted partials [heads * rows, dim] and this
+    rank's shard of their sum [heads / W * rows, dim], all FP32), ranks gather the
+    LSEs alone and reduce-scatter weighted partials over the heads.
     """
 
     def __init__(self, partial, lse, output, *, runtime, session, coordinator, name, staging=None, rank=None,
-                 threads=None, block_limit=None):
+                 sums=None, threads=None, block_limit=None):
         import torch.distributed as dist
         from b12x.comm import pcie
         from b12x.preparation import CollectiveRequirement, PreparedCall
-        from hyperflare_recipes.components.collectives import PreparedAllGather, _roce
+        from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedReduceScatter, _roce
         from ignition.preparation.tuning import declare
 
         rows = partial.shape[0]
         self.roce = _roce(runtime)
+        self.sums = self.roce and sums is not None
+        if self.sums:
+            heads, dim = partial.shape[1:]
+            world = runtime.world_size
+            every, weighted, shard = sums
+            if (heads % world or partial.dtype != torch.bfloat16
+                    or lse.shape != (rows, heads) or lse.dtype != torch.float32
+                    or output.shape != (rows, heads // world, dim) or output.dtype != torch.bfloat16
+                    or every.shape != (rows, world * heads) or every.dtype != torch.float32
+                    or weighted.shape != (heads * rows, dim) or weighted.dtype != torch.float32
+                    or shard.shape != (heads // world * rows, dim) or shard.dtype != torch.float32):
+                raise ValueError("RoCE weighted head sums require BF16 partials, FP32 LSE and head-major FP32 sums")
+            self.output, self.world = output, world
+            self.gather = PreparedAllGather(lse, every, runtime=runtime, session=session,
+                                            coordinator=coordinator, name=f"{name}.lse")
+            step, local = sum_rows(runtime, heads, dim), heads // world
+            self.bounds = [(begin, min(begin + step, rows)) for begin in range(0, rows, step)]
+            # One prepared reduction per part: a prepared collective runs once in a captured graph.
+            self.reduces = [PreparedReduceScatter(weighted[heads * begin:heads * end], shard[local * begin:local * end],
+                                                  runtime=runtime, session=session, coordinator=coordinator,
+                                                  name=f"{name}.shards{begin}")
+                            for begin, end in self.bounds]
+            return
         if self.roce:
             heads, dim = partial.shape[1:]
             world = runtime.world_size
@@ -227,7 +309,11 @@ class PreparedLseReduceScatter:
     def functional(self, *, session):
         self.output_layout = tuple(self.output.shape), tuple(self.output.stride()), self.output.dtype
         self.output = None
-        if self.roce:
+        if self.sums:
+            self.gather.functional(session=session)
+            for reduce in self.reduces:
+                reduce.functional(session=session)
+        elif self.roce:
             self.send_layout = tuple(self.send.shape), self.send.dtype
             self.send = self.received = None
             self.gather.functional(session=session)
@@ -237,6 +323,13 @@ class PreparedLseReduceScatter:
         output = self.output
         if output is None:
             output = torch.empty_strided(self.output_layout[0], self.output_layout[1], dtype=self.output_layout[2], device=partial.device)
+        if self.sums:
+            rows, heads, dim = partial.shape
+            share = shares(lse, self.gather(lse).view(rows, self.world, heads))
+            for (begin, end), reduce in zip(self.bounds, self.reduces):
+                shard = reduce(weigh(partial[begin:end], share[begin:end]))
+                output[begin:end].copy_(shard.view(heads // self.world, end - begin, dim).transpose(0, 1))
+            return output
         if self.roce:
             send = self.send
             if send is None:
