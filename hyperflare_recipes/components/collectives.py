@@ -14,6 +14,7 @@ output its consumers read.
 import inspect
 import itertools
 from math import prod
+import os
 import weakref
 from dataclasses import dataclass
 
@@ -261,10 +262,17 @@ def _roce_supports_addend(runtime, source) -> bool:
 
 def _roce_plan(runtime, coordinator, surface, dtype=torch.bfloat16):
     """One fixed RoCEnante plan; every operation's geometry is validated by the runtime at launch."""
+    import torch.distributed as dist
     from b12x.comm import roce
 
+    hosts = coordinator.hosts
+    group = getattr(runtime, "group", None)
+    if group is not None and dist.is_initialized():
+        group_ranks = tuple(dist.get_process_group_ranks(group))
+        if len(group_ranks) != len(hosts):
+            hosts = tuple(hosts[coordinator.ranks.index(r)] for r in group_ranks)
     query = roce.query_from_runtime(runtime, surface=surface, call={"dtypes": (str(dtype).removeprefix("torch."),)},
-                                    topology="roce_rdma", peer_hosts=coordinator.hosts)
+                                    topology="roce_rdma", peer_hosts=hosts)
     return roce.plan(query, runtime=runtime)
 
 
@@ -369,8 +377,8 @@ class ConcurrentAllReduce:
         from ignition.preparation.scratch import ScratchArena
 
         plans = tuple(parallel_plans)
-        if reduce.single or _roce(reduce.runtime):
-            raise ValueError("concurrent all-reduce requires a prepared PCIe channel")
+        if reduce.single:
+            raise ValueError("concurrent all-reduce requires a prepared multi-rank channel")
         if not isinstance(workspace, ScratchArena) or not workspace.overlap or not plans:
             raise ValueError("concurrent all-reduce requires an overlap arena and local plans")
         self.reduce = reduce
@@ -1585,19 +1593,99 @@ def _fake_chunked_all_gather_gated(source, gates, output, dependencies, handle):
     pass
 
 
+@torch.library.custom_op("flare::start_chunked_all_gather_gated", mutates_args=("output",))
+def _start_chunked_all_gather_gated(source: torch.Tensor, gates: torch.Tensor, output: torch.Tensor,
+                                    dependencies: list[torch.Tensor], handle: int, stream: int) -> None:
+    auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
+    auxiliary.wait_stream(torch.cuda.current_stream(source.device))
+    owner = _OWNERS[handle]
+    with torch.cuda.stream(auxiliary):
+        if owner.launches:
+            for index, (begin, end) in enumerate(owner.bounds):
+                _gather_columns(source[begin:end], output[begin:end], owner.parts[0].handle,
+                                gate=gates[index:index + 1])
+        else:
+            for index, ((begin, end), part) in enumerate(zip(owner.bounds, owner.parts, strict=True)):
+                _gather_columns(source[begin:end], output[begin:end], part.handle,
+                                gate=gates[index:index + 1])
+
+
+@_start_chunked_all_gather_gated.register_fake
+def _fake_start_chunked_all_gather_gated(source, gates, output, dependencies, handle, stream):
+    pass
+
+
+@torch.library.custom_op("flare::join_chunked_all_gather_gated", mutates_args=("output",))
+def _join_chunked_all_gather_gated(source: torch.Tensor, gates: torch.Tensor, output: torch.Tensor,
+                                   dependencies: list[torch.Tensor], dependency: torch.Tensor,
+                                   stream: int) -> None:
+    torch.cuda.current_stream(source.device).wait_stream(torch.cuda.ExternalStream(stream, device=source.device))
+
+
+@_join_chunked_all_gather_gated.register_fake
+def _fake_join_chunked_all_gather_gated(source, gates, output, dependencies, dependency, stream):
+    pass
+
+
+@dataclass(frozen=True)
+class PendingChunkedGatedAllGather:
+    source: torch.Tensor
+    gates: torch.Tensor
+    output: torch.Tensor
+    dependencies: list[torch.Tensor]
+
+
+class ConcurrentChunkedGatedAllGather:
+    """Overlap a prepared gated chunked column gather with local compute on an auxiliary stream."""
+
+    def __init__(self, gather, *, workspace, session, parallel_plans):
+        from ignition.preparation.scratch import ScratchArena
+
+        plans = tuple(parallel_plans)
+        if not gather.parts or gather.parts[0].single:
+            raise ValueError("concurrent gated chunked gather requires a prepared multi-rank channel")
+        if not isinstance(workspace, ScratchArena) or not workspace.overlap or not plans:
+            raise ValueError("concurrent gated chunked gather requires an overlap arena and local plans")
+        self.gather = gather
+        self.stream = workspace.auxiliary_stream
+        self.stream_handle = self.stream.cuda_stream
+        required_sms = _collective_reserve_sms(gather.parts[0].runtime)
+        for part in gather.parts:
+            for plan in plans:
+                workspace.register_parallel(part.plan, plan, reserve_sms=required_sms)
+        register_finalizer(session, self.validate_scratch)
+
+    def validate_scratch(self):
+        for part in self.gather.parts:
+            if part.plan.memory_requirements().scratch_nbytes:
+                raise ValueError("concurrent gated chunked gather requires plans without caller scratch")
+
+    def start(self, source, gates, output=None, *, dependencies=()):
+        if output is None:
+            output = self.gather.output
+        if output is None:
+            shape, stride, dtype = self.gather.output_layout
+            output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+        deps = [*self.gather.dependencies, *dependencies]
+        _start_chunked_all_gather_gated(source, gates, output, deps, self.gather.handle, self.stream_handle)
+        return PendingChunkedGatedAllGather(source, gates, output, deps)
+
+    def finish(self, pending, dependency):
+        _join_chunked_all_gather_gated(
+            pending.source, pending.gates, pending.output, pending.dependencies, dependency, self.stream_handle
+        )
+        return pending.output
+
+
 class PreparedChunkedAllGather:
     """Column gathers of more rows than the channel's batch capacity, gathered in row chunks it accepts.
 
     Each chunk is a PreparedAllGather over contiguous row views of the source and output, so a channel sized
     for decode can also gather prefill activations; the chunks run in order on one stream.
 
-    Across RoCE hosts a chunk's gathered rows fit half of the one-shot capacity (`_roce_part_rows`), and
-    the chunks are launches of one prepared gather inside one operation of the traced forward, which
-    keeps a prefill forward's operation count independent of its row count. `dependencies` order
-    storage writes before the chunks. With `has_gate`, a call's `gates` (int32, one a chunk, the same
-    on every rank) skip the chunks whose gate is zero and leave their output rows unwritten.
-    `scale` multiplies a RoCE chunk's rows: every launch is a node of every captured graph whether
-    or not its gate is open, and a chunk of four times the rows costs about 1.4 times as much a row.
+    Across RoCE hosts, gated gathers chunk rows so closed chunks skip unused history (`_roce_part_rows`
+    scaled by `scale`). Ungated gathers fit in one paced RoCE exchange whenever the channel capacity allows
+    (override with FLARE_ROCE_LEGACY_CHUNK=1 to force legacy small parts).
     """
 
     launches = False
@@ -1609,8 +1697,12 @@ class PreparedChunkedAllGather:
         if runtime is None:
             step = rows
         elif roce:
-            step = min(rows, scale * _roce_part_rows(runtime, source[0].numel() * source.element_size(),
-                                                     gathered=True))
+            row_bytes = source[0].numel() * source.element_size()
+            if has_gate or os.environ.get("FLARE_ROCE_LEGACY_CHUNK") == "1":
+                step = min(rows, scale * _roce_part_rows(runtime, row_bytes, gathered=True))
+            else:
+                cap = max(runtime.max_gather_bytes, runtime.pipe_bytes // runtime.world_size)
+                step = max(1, min(rows, cap // row_bytes))
         else:
             step = max(1, min(rows, runtime.max_batch_size))
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
@@ -1624,9 +1716,8 @@ class PreparedChunkedAllGather:
             raise ValueError("gated chunks require a runtime whose gather reads a device gate")
         self.dependencies = list(dependencies) if self.launches else []
         self.output = output
-        if self.launches:
-            self.handle = next(_HANDLES)
-            _OWNERS[self.handle] = self
+        self.handle = next(_HANDLES)
+        _OWNERS[self.handle] = self
 
     def functional(self, *, session):
         """Allocate one destination shared by the ordered row chunks."""
@@ -1723,19 +1814,23 @@ class PreparedChunkedAllReduce:
 
     sharded = False
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False,
+                 max_chunk_rows=None):
         rows = source.shape[0]
         step = rows
         if runtime is not None and _roce(runtime):
             row_bytes = source[0].numel() * source.element_size()
             step = min(rows, max(runtime.max_size, runtime.pipe_bytes) // row_bytes)
+            if max_chunk_rows is not None:
+                step = min(step, max_chunk_rows)
             if step < 1:
                 raise ValueError("one reduction row exceeds the RoCE channel capacity")
-            world = runtime.world_size
-            part = min(rows, _roce_part_rows(runtime, row_bytes))
-            if (part and rows == step and rows % world == 0 and _roce_pipelined(runtime, source)
-                    and source.dtype is torch.bfloat16 and row_shard_surfaces(runtime)):
-                self.sharded, self.world, step = True, world, part
+            if os.environ.get("FLARE_ROCE_SHARDED_REDUCE") == "1":
+                world = runtime.world_size
+                part = min(rows, _roce_part_rows(runtime, row_bytes))
+                if (part and rows == step and rows % world == 0 and _roce_pipelined(runtime, source)
+                        and source.dtype is torch.bfloat16 and row_shard_surfaces(runtime)):
+                    self.sharded, self.world, step = True, world, part
         elif runtime is not None:
             from b12x.comm import pcie
 
@@ -1751,6 +1846,8 @@ class PreparedChunkedAllReduce:
                            else runtime.should_allreduce)
                 while step > 1 and not accepts(source[:step]):
                     step = (step + 1) // 2
+            if max_chunk_rows is not None:
+                step = min(step, max_chunk_rows)
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
         if self.sharded:
             begin, end = self.bounds[0]
@@ -2013,7 +2110,11 @@ def _gather_columns(source, output, handle, gate=None):
     output = _gather_transport_view(output, roce=owner.roce)
     kwargs = {} if gate is None else {"gate": gate}
     if owner.roce:
-        runtime.all_gather(source, dim=-1, out=output, plan=owner.plan, **kwargs)
+        if getattr(owner, "roce_pipelined_col", False) and gate is None:
+            row_bytes = source.shape[1] * source.element_size()
+            runtime.gather_shards(source, out=output, plan=owner.plan, col_row_bytes=row_bytes)
+        else:
+            runtime.all_gather(source, dim=-1, out=output, plan=owner.plan, **kwargs)
         return
     runtime.all_gather_heads(
         source.view(source.shape[0], runtime.heads_per_rank, runtime.query_head_dim),
@@ -2086,8 +2187,8 @@ class ConcurrentAllGather:
         from ignition.preparation.scratch import ScratchArena
 
         plans = tuple(parallel_plans)
-        if gather.single or gather.roce:
-            raise ValueError("concurrent column gather requires a prepared PCIe channel")
+        if gather.single:
+            raise ValueError("concurrent column gather requires a prepared multi-rank channel")
         if not isinstance(workspace, ScratchArena) or not workspace.overlap or not plans:
             raise ValueError("concurrent column gather requires an overlap arena and local plans")
         self.gather = gather
@@ -2324,21 +2425,43 @@ class PreparedAllGather:
                 or output.dtype != source.dtype or not source.is_contiguous() or not output.is_contiguous()):
             raise ValueError("column gathers require contiguous matching BF16, FP32 or E4M3 matrices")
         self.roce = _roce(runtime)
+        self.roce_pipelined_col = False
         if self.roce and source.shape[1] * source.element_size() % 16:
             raise ValueError("RoCE gathers require column partitions of whole 16-byte packs")
         transport_source = _gather_transport_view(source, roce=self.roce)
         transport_output = _gather_transport_view(output, roce=self.roce)
         if self.roce:
+            local_bytes = transport_source.numel() * 2
+            total_bytes = local_bytes * runtime.world_size
+            row_bytes = transport_source.shape[1] * 2
+            self.gated = bool(has_gate and _accepts_keyword(getattr(runtime, "all_gather", None), "gate"))
+            use_pipelined = (
+                not has_gate
+                and total_bytes >= (1 << 20)
+                and _accepts_keyword(getattr(runtime, "gather_shards", None), "col_row_bytes")
+                and runtime.should_gather_shards(transport_source)
+                and os.environ.get("FLARE_ROCE_ONESHOT_GATHER") != "1"
+            )
+            max_local = (runtime.pipe_bytes // runtime.world_size) if use_pipelined else runtime.max_gather_bytes
             if (transport_source.dtype != torch.bfloat16
                     or transport_output.shape != (source.shape[0], transport_source.shape[1] * runtime.world_size)
-                    or not 0 < transport_source.numel() * 2 <= runtime.max_gather_bytes):
+                    or not 0 < local_bytes <= max_local):
                 raise ValueError("RoCE gathers require BF16, FP32 or E4M3 column partitions within the byte capacity")
-            self.gated = bool(has_gate and _accepts_keyword(getattr(runtime, "all_gather", None), "gate"))
-            self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_gather")
+            self.roce_pipelined_col = use_pipelined
+            surface = "AllReduce.gather_shards" if use_pipelined else "AllReduce.all_gather"
+            self.plan = _roce_plan(runtime, coordinator, surface)
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
             one_gate = torch.ones((1,), dtype=torch.int32, device=source.device) if self.gated else None
             # Priming runs before the plan is published, so it launches the materialized gather directly.
             def prepare_gather(state):
+                if use_pipelined:
+                    return PreparedCall(
+                        run=lambda: runtime._run_prepared_gather_shards(
+                            transport_source, prepared=state, out=transport_output, col_row_bytes=row_bytes,
+                        ),
+                        output=output,
+                        owners=(runtime, transport_source, transport_output),
+                    )
                 if one_gate is not None and _accepts_keyword(getattr(runtime, "run_prepared_all_gather", None), "gate"):
                     return PreparedCall(
                         run=lambda: runtime.run_prepared_all_gather(

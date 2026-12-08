@@ -239,7 +239,8 @@ class PreparationConfig(BasePreparationConfig):
             if self.roce_ring or self.roce_chain:
                 raise ValueError("Kimi preparation across hosts requires a switched fabric: omit --roce-ring and --roce-chain")
             if self.context_parallel and self.context_parallel_size != len(self.devices):
-                raise ValueError("Kimi context parallelism across hosts must span every rank")
+                if not (len(self.devices) == 16 and self.context_parallel_size == 8):
+                    raise ValueError("Kimi context parallelism across hosts must span every rank, or use DCP8 at TP16")
             if self.row_shard_prefill:
                 raise ValueError("--row-shard-prefill requires GPUs on one host")
             if self.tiered_moe_offload.enabled:
@@ -364,6 +365,23 @@ def remote_gather_bytes(config, model, world, *, slots, max_tokens):
     return max(2 << 20, -(-2 * elements // 16) * 16)
 
 
+def remote_dcp_gather_bytes(config, model, world, dcp_size, *, slots):
+    """Bytes of the largest per-rank contribution on a switch-local DCP subgroup RoCE runtime."""
+    from .dcp import RECORD_BYTES
+    from hyperflare_recipes.recipes.kimi31.dcp import TOPK
+
+    heads = model.text["num_attention_heads"] // world
+    dcp_heads = heads * dcp_size
+    exchange = max(config.decode_tokens, slots * config.draft_tokens)
+    elements = max(
+        exchange * heads * RECORD_BYTES,  # absorbed query heads (FP8; 2x margin)
+        exchange * dcp_heads * 2,  # FP32 LSEs (4 bytes = 2 BF16 elements each)
+        config.decode_tokens * TOPK * 4,  # FP32 candidate scores and int32 IDs
+        -(-config.prefill_chunk_size // dcp_size) * TOPK * 2,  # prefill selected int32 IDs
+    )
+    return max(2 << 20, -(-2 * elements // 16) * 16)
+
+
 def _benchmark_state(buffers, pool, requests, speculation):
     state = {name: tensor for name, tensor in buffers.items() if name != "state_pool"}
     state["state_pool"] = pool.backing[:int(pool.memory_capacity[0].item())]
@@ -453,6 +471,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
                                     draft_checkpoint=draft_checkpoint, peers=peers,
                                     vision=config.vision,
+                                    vision_tp=not config.spans_hosts,
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_body_quantization=config.draft_body_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
@@ -506,20 +525,27 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         coordinator = CollectivePreparation(group)
         is_exl3 = weights.config.text.get("quantization_config", {}).get("quant_method") == "exl3"
         if coordinator.spans_hosts:
-            # Separate hosts share no memory. One RoCE runtime carries every reduction and gather in
-            # rank-serial order: a few decode rows reduce one-shot, more two-shot, and prefill chunks in
-            # sharded parts.
-            # Context ranks gather each prefill layer's visible history instead of reading peer caches.
+            # Separate hosts share no memory. When DCP spans the whole cluster, one RoCE runtime
+            # carries every reduction and gather. With hybrid DCP8 at TP16, a second switch-local
+            # RoCE communicator carries all DSA context collectives (heads, LSE, candidates,
+            # selections, and gated history) without crossing the inter-switch uplink.
             from hyperflare_recipes.recipes.kimi31.dcp import (
-                PREFILL_ROWS, TWO_SHOT_BYTES, AttentionConstants, ContextParallel,
+                PREFILL_ROWS, TWO_SHOT_BYTES, AttentionConstants, ContextParallel, TOPK,
             )
             from .dcp import RECORD_BYTES, ContextShards
 
+            hybrid_dcp = config.context_parallel and config.context_parallel_size < shard.world_size
+            tp_comm_kwargs = (
+                dict(communicator_id=f"tp{shard.world_size}", members=tuple(range(shard.world_size)))
+                if hybrid_dcp
+                else {}
+            )
             collective = create_roce_runtime(group, device, max_tokens=config.decode_tokens,
                 pipe_tokens=max_tokens, hidden_size=weights.config.hidden,
                 gather_bytes=remote_gather_bytes(config, weights.config, shard.world_size, slots=slots,
                                                  max_tokens=max_tokens),
-                core_storage=core_storage, two_shot_bytes=TWO_SHOT_BYTES.get(shard.world_size))
+                core_storage=core_storage, two_shot_bytes=TWO_SHOT_BYTES.get(shard.world_size),
+                **tp_comm_kwargs)
             prefill_collective = router_collective = route_collective = None
             vocabulary_collective = embedding_collective = prefill_route_collective = collective
             latent_runtimes = (collective,)
@@ -530,12 +556,47 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     draft_context_collective = convolution_collective = collective
                 elif config.markov_head_quantization is None:
                     markov_collective = collective
-            context = ContextParallel(ContextShards.on(rank, shard.world_size, device), heads=collective,
-                coordinator=coordinator, peers=None,
-                attention_constants=AttentionConstants.allocate(
-                    device, query_capacity=config.decode_tokens, prefill_rows=PREFILL_ROWS),
-                candidates=collective, selections=collective, remote=True, records=collective)
+            if hybrid_dcp:
+                size = config.context_parallel_size
+                dcp_groups = tuple(
+                    dist.new_group(ranks=list(range(start, start + size)), backend=dist.get_backend(group))
+                    for start in range(0, shard.world_size, size)
+                )
+                for start, subgroup in zip(range(0, shard.world_size, size), dcp_groups, strict=True):
+                    coordinator.register_group(tuple(range(start, start + size)), subgroup)
+                group_index = rank // size
+                dcp_group = dcp_groups[group_index]
+                dcp_rank = rank % size
+                dcp_members = tuple(range(group_index * size, (group_index + 1) * size))
+                dcp_heads = weights.config.text["num_attention_heads"] * size // shard.world_size
+                dcp_exchange = max(config.decode_tokens, slots * config.draft_tokens)
+                dcp_pipe_bytes = max(
+                    size * (-(-config.prefill_chunk_size // size)) * TOPK * 4,
+                    dcp_exchange * dcp_heads * 512 * 4,
+                    4 << 20,
+                )
+                dcp_collective = create_roce_runtime(
+                    dcp_group, device, max_tokens=1,
+                    pipe_tokens=-(-dcp_pipe_bytes // 8192), hidden_size=4096,
+                    gather_bytes=remote_dcp_gather_bytes(config, weights.config, shard.world_size, size, slots=slots),
+                    core_storage=core_storage, two_shot_bytes=TWO_SHOT_BYTES.get(size),
+                    communicator_id=f"dcp{size}-{dcp_members[0]}", members=dcp_members,
+                )
+                context = ContextParallel(ContextShards.on(dcp_rank, size, device), heads=dcp_collective,
+                    coordinator=coordinator, peers=None,
+                    attention_constants=AttentionConstants.allocate(
+                        device, query_capacity=config.decode_tokens, prefill_rows=PREFILL_ROWS),
+                    candidates=dcp_collective, selections=dcp_collective, remote=True, records=dcp_collective,
+                    groups=dcp_groups)
+            else:
+                dcp_collective = collective
+                context = ContextParallel(ContextShards.on(rank, shard.world_size, device), heads=collective,
+                    coordinator=coordinator, peers=None,
+                    attention_constants=AttentionConstants.allocate(
+                        device, query_capacity=config.decode_tokens, prefill_rows=PREFILL_ROWS),
+                    candidates=collective, selections=collective, remote=True, records=collective)
         else:
+            dcp_collective = None
             # Prefill activations reduce in chunks of the rows decode and verification already need a channel for: a
             # channel sized for whole prefill chunks would stage 448 MiB per rank for 4096 rows. With row-sharded
             # prefill at TP16, the 2048-row island channel serves hidden RS/AG, expert RS/A2A, and paired route gathers.
@@ -931,10 +992,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         pool.clear_for_preparation()
 
     try:
+        extra_collectives = () if dcp_collective is None or dcp_collective is collective else (dcp_collective,)
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
-            stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
-            compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
-            retain_graphs=config.retain_graphs, materialize=materialize,
+            stream=stream, pool=graph_pool, collective=collective, additional_collectives=extra_collectives,
+            coordinator=coordinator, compile_decoder=config.compile_decoder, progress=progress,
+            cache_root=config.kernel_cache, retain_graphs=config.retain_graphs, materialize=materialize,
             warmup_storage=core_storage,
             compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "vision", "speculative"))
         tiered_export = tiered.export_kwargs(
@@ -1021,6 +1083,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         close_resources=(() if scoring is None else (scoring,)) +
                         (() if prefill_collective is None else (prefill_collective,)) +
                         ((collective,) if coordinator.spans_hosts else ()) +
+                        ((dcp_collective,) if coordinator.spans_hosts and dcp_collective is not collective else ()) +
                         (() if context is None or getattr(context, "candidate_owners", None) is None
                          else (context.candidate_owners,)) +
                         (() if context is None or getattr(context, "published_candidates", None) is None
@@ -1037,7 +1100,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                *(() if not patches else (vision_state.arena,))]), *completion.zero_ranges(),
                            *tiered.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, forwards, context,
-                   compiled, stream, graph_pool, session, coordinator, collective, prefill_collective,
+                   compiled, stream, graph_pool, session, coordinator, collective, dcp_collective, prefill_collective,
                    vocabulary_collective, embedding_collective, router_collective, route_collective,
                    prefill_route_collective,
                    vision_inputs, vision_prefill, vision_state, deferred_pool,

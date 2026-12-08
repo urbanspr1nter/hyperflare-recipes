@@ -40,7 +40,7 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
-             online_mxfp8_scope="all", peers=None, vision=True, draft_head_quantization=None,
+             online_mxfp8_scope="all", peers=None, vision=True, vision_tp=True, draft_head_quantization=None,
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
              offload_packer=None, share_expert_slabs=False, replicate_routers=False):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
@@ -71,7 +71,7 @@ class ModelWeights:
             vision_mxfp8 = online_mxfp8 and online_mxfp8_scope in ("all", "kda-all")
             vision = VisionWeights.load(
                 manifest, device, shard=shard,
-                tp_enabled=(shard.world_size in (8, 16)),
+                tp_enabled=(vision_tp and shard.world_size in (8, 16)),
                 online_mxfp8=vision_mxfp8, progress=progress,
             )
             release_unused()

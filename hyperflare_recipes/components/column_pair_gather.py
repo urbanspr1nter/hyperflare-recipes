@@ -239,7 +239,11 @@ class PreparedColumnPairGather:
                 for index, (begin, end) in enumerate(self.bounds)
             )
         else:
-            gather = PreparedChunkedAllGather if _roce(runtime) else PreparedAllGather
+            use_chunked = (
+                _roce(runtime)
+                and self.send.numel() * 2 > max(runtime.max_gather_bytes, runtime.pipe_bytes // runtime.world_size)
+            )
+            gather = PreparedChunkedAllGather if use_chunked else PreparedAllGather
             self.parts = tuple(gather(self.send[:end - begin], self.received[:end - begin],
                 runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.{index}")
                 for index, (begin, end) in enumerate(self.bounds))

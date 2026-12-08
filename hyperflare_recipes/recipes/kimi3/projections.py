@@ -11,5 +11,6 @@ from hyperflare_recipes.components.linear import QuantizedProjection, Unquantize
 def prepare_projection(source, weight, output, *, session, name, workspace):
     if isinstance(weight, torch.Tensor):
         return UnquantizedProjection(source, weight, output, session=session, name=name)
+    mode = "auto" if getattr(session, "native_dense_activations", False) else "a16"
     return QuantizedProjection(source, weight, output, session=session, name=name,
-                               activation_mode="a16", workspace=workspace)
+                               activation_mode=mode, workspace=workspace)

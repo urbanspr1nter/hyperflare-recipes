@@ -25,6 +25,8 @@ sixteen ranks, and a reduce-scatter beyond the capacity takes the pipelined path
 about a hundred times.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -144,8 +146,10 @@ def weigh(partial, share):
 
 
 def sum_rows(runtime, heads, dim):
-    """Rows whose weighted FP32 partials one reduce-scatter sums within half of the one-shot capacity."""
-    return max(1, runtime.max_size // 2 // (heads * dim * 4))
+    """Rows whose weighted FP32 partials one reduce-scatter sums within channel capacity."""
+    if os.environ.get("FLARE_ROCE_LEGACY_LSE_SUM_ROWS") == "1" or not getattr(runtime, "pipe_bytes", 0):
+        return max(1, runtime.max_size // 2 // (heads * dim * 4))
+    return max(1, runtime.pipe_bytes // (heads * dim * 4))
 
 
 def remote_exchange(runtime, rank, rows, heads, dim, buffer):

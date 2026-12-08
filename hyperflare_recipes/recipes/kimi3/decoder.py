@@ -75,6 +75,11 @@ def _route_max_rows(runtime, config, world):
         c = config.text
         cols = (c["routed_expert_hidden_size"] + 2 * c["num_experts"]) // world
         return (runtime.island_rs.max_elements // world) // cols if cols > 0 else 0
+    if _roce(runtime):
+        c = config.text
+        cols = (c["routed_expert_hidden_size"] + 2 * c["num_experts"]) // world
+        cap = max(runtime.max_gather_bytes, runtime.pipe_bytes // world)
+        return cap // (cols * 2) if cols > 0 else 0
     return getattr(runtime, "max_batch_size", 0)
 
 
@@ -85,7 +90,7 @@ def _runtime_accepts_chunk(runtime, tensor):
     from hyperflare_recipes.components.collectives import _roce
 
     if _roce(runtime):
-        return False
+        return runtime.should_allreduce(tensor)
     if isinstance(runtime, pcie.DmaAllReduce):
         return runtime.should_allreduce(tensor)
     if getattr(runtime, "algorithm", None) == "oneshot":
@@ -690,9 +695,8 @@ class PreparedDecoder:
         pipeline_chunk = None
         reduce_step = None
         min_pipeline_tokens = 1024 if row_shard_prefill else 2048
-        # One RoCE runtime orders every exchange on the main stream, so prefill across hosts stays serial.
+        # Overlap two-half prefill collectives with local GEMMs when the overlap arena is active.
         if (mode == "prefill" and rs_runtime is not None and prefill_route_runtime is not None
-                and not _roce(rs_runtime)
                 and workspace is not None and workspace.overlap and tokens >= min_pipeline_tokens):
             half = tokens // 2
             step = half
@@ -882,7 +886,8 @@ class PreparedDecoder:
                 row_shard_ops = (rs_parts, ag_parts, crs, cag, crs_sm, cag_sm)
             else:
                 reduce = PreparedChunkedAllReduce(source, total, runtime=runtime, coordinator=coordinator,
-                    session=session, name=prefix + ".reduce")
+                    session=session, name=prefix + ".reduce",
+                    max_chunk_rows=reduce_step if pipeline_chunk is not None else None)
                 mlp_reduce = (
                     PreparedChunkedAllReduce(source, total, runtime=runtime, coordinator=coordinator,
                         session=session, name=prefix + ".mlp_reduce", has_addend=True).functional(session=session)

@@ -181,9 +181,7 @@ class PreparedDSA(PreparedMLAProjection):
                     threads=lse_threads, block_limit=lse_blocks, **staging)
             self.parts[rows] = part
         self.query_overlap = None
-        # One RoCE runtime orders every exchange on the main stream, so no gather overlaps local work.
-        if (mode in ("decode", "verify") and len(self.parts) == 1 and workspace is not None and workspace.overlap
-                and not self.remote):
+        if mode in ("decode", "verify") and len(self.parts) == 1 and workspace is not None and workspace.overlap:
             part, = self.parts.values()
             q_rows = self.absorbed.shape[0]
             # Both candidate transports consume the joined query before reusing the channel.
@@ -192,6 +190,20 @@ class PreparedDSA(PreparedMLAProjection):
             send = storage.buffer("query_send", (q_rows, heads * RECORD_BYTES), FP8)
             self.query_overlap = ConcurrentAllGather(part["gather"], workspace=workspace, session=session,
                                                      parallel_plans=self.indexer.local_plans, send_buffer=send)
+        self.history_overlap = (
+            mode == "prefill"
+            and self.remote
+            and self.history is not None
+            and self.indexer.sharded is not None
+            and workspace is not None
+            and workspace.overlap
+        )
+        if self.history_overlap:
+            self.history.enable_concurrent(
+                workspace=workspace,
+                session=session,
+                parallel_plans=self.indexer.sharded.local_plans,
+            )
 
         self.functional(session=session)
         if self.history is not None:
@@ -245,12 +257,23 @@ class PreparedDSA(PreparedMLAProjection):
                           if shared_index is None else
                           self.indexer.project(source, projected.query_norm, metadata, slots=slots,
                                                scale_weights=not fuse_raw_weights))
-        selected_all = None if self.indexer.sharded is None else self.indexer.sharded(query, weights, metadata)
         history = None
         if self.history is not None or self.reuse_records:
             visible_end = (metadata.starts + metadata.lengths) * (metadata.lengths > 0)
-        if self.history is not None:
-            history = self.history(metadata.page_table[0], visible_end)
+        if self.history_overlap and not observe_selection:
+            index_history = self.indexer.sharded.gather_history(metadata, end=visible_end)
+            pending_history = self.history.start(
+                metadata.page_table[0], visible_end, dependencies=(self.cache, index_history)
+            )
+            local_selected = self.indexer.sharded.score_local(query, weights, metadata, index_history)
+            history = self.history.finish(pending_history, local_selected)
+            selected_all = self.indexer.sharded.exchange_selected(
+                local_selected, index_history, dependencies=(history,)
+            )
+        else:
+            selected_all = None if self.indexer.sharded is None else self.indexer.sharded(query, weights, metadata)
+            if self.history is not None:
+                history = self.history(metadata.page_table[0], visible_end)
         if self.reuse_records:
             record_slab = torch.empty((self.slab_rows, RECORD_BYTES), dtype=FP8, device=source.device)
         single_bound = len(self.indexer.bounds) == 1
