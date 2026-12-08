@@ -235,15 +235,15 @@
 [ ] Return the graphs of Kimi K3.1 with one rank per host to their former
     size. Prefill exchanges run in parts of about a megabyte; each part is a
     launch and so a node of every captured graph. Forty-seven graphs hold
-    393,000 nodes and 287 MB a rank where one pipelined exchange a reduction
-    held 171,000 and 127 MB, a rank keeps about 1.5 GiB more host memory for
-    them, and serving has 3,100 KV pages where it had 3,754. A pipelined RoCE
-    reduction that costs sixteen ranks what its parts cost alone, or one
-    launch that carries several parts, would remove them. One exchange of a
-    4096-row chunk costs five to fourteen times its parts; parts half again
-    as large as a megabyte cost two to three times as much a row; a shard
-    gather over several reduce-scatters returns other bits than the gather of
-    each.
+    391,000 nodes and 285 MB a rank where one pipelined exchange a reduction
+    held 171,000 and 127 MB, and a rank keeps about 1.5 GiB more host memory
+    for them, which serving would otherwise give to about 500 KV pages. A
+    pipelined RoCE reduction that costs sixteen ranks what its parts cost
+    alone, or one launch that carries several parts, would remove them. One
+    exchange of a 4096-row chunk costs five to fourteen times its parts;
+    parts half again as large as a megabyte cost two to three times as much a
+    row; a shard gather over several reduce-scatters returns other bits than
+    the gather of each.
 
 [ ] Plan one rail a peer over both ConnectX-7 functions of a DGX Spark
     without relying on subnets. Sixteen Sparks spread each host's peers over
@@ -253,16 +253,9 @@
     subnets are striped as two rails, which takes two to four times as long
     for the gathers of a prefill chunk.
 
-[ ] Return the memory of received export manifests on rank zero. A
-    sixteen-host Kimi K3.1 export receives three peers at a time, yet rank
-    zero's process grows by 8 GiB over fifteen peers and ends the stage with
-    4.3 GiB available on a DGX Spark; an export that also receives fifteen
-    new 1.1 GB state payloads has ended there when the host's memory guard
-    stopped it.
-
-[ ] Qualify Kimi K3.1 Pro with one rank per host beyond 302,602 prompt tokens
-    with the complete checkpoint, and with DFlash2 and sliding-window DSpark
-    drafts and prompt log-probabilities. Every sparse layer of every prefill
+[ ] Qualify Kimi K3.1 Pro with one rank per host beyond 299,772 prompt tokens
+    with the complete checkpoint, and with DFlash2 drafts and prompt
+    log-probabilities. Every sparse layer of every prefill
     graph gathers the whole visible history, 708 bytes per position, and
     interleaves the index keys with a copy sized by the prepared context;
     compare with gathering only the positions a chunk adds.

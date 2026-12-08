@@ -1510,37 +1510,41 @@ snapshot's placement.
 Resources on DGX Sparks. A GB10 shares 121.7 GiB between the host and the GPU, and a rank holds 86 GiB of
 weights with `--online-mxfp8`. Every part of a prefill exchange is a launch in every captured graph: at
 `--max-concurrency 4 --speculative-token-capacity 32 --speculative-graph-budget 16`, 47 graphs hold
-393,000 nodes and 287 MB a rank, and a rank keeps about 1.5 GiB of host memory for them from capture on.
+391,000 nodes and 285 MB a rank, and a rank keeps about 1.5 GiB of host memory for them from capture on.
 During export rank zero also receives every peer's export manifest, 234 MB of JSON that lists every
-span of the peer's weights, and the payloads its cache lacks. Its process grows by 8 GiB over fifteen
-peers: it enters that stage with 12 GiB available and leaves it with 4.3 GiB (`--transfer-streams 1`
-keeps its receive buffers small). Serving sizes its KV pages from the memory that remains;
-`flare run --memory-limit=-12G` on every rank leaves each host about 12 GiB and 3,100 KV pages, 6.3
-million KV tokens.
+span of the peer's weights, and the payloads its cache lacks, three peers at a time: it enters that
+stage with 12 GiB available and keeps more than 10 GiB through it. Serving sizes its KV pages from the
+memory that remains. `flare run --memory-limit=-12G` on every rank leaves each host about 12 GiB and,
+with the sliding-window draft (`--speculative-method dspark`), 4,152 KV pages, 8.5 million KV tokens;
+the full-context preview draft keeps its own records in every page and leaves 3,100 pages.
 
 Qualification. Exercised on sixteen DGX Sparks (SM121) on two switches joined by an uplink, in the
-fabric layout above, with the complete checkpoint and the DSpark preview draft carried in `dspark/`:
-export with compiled forwards, default kernel tuning, `--max-concurrency 4 --speculative-token-capacity
-32 --speculative-graph-budget 16 --online-mxfp8 --transfer-streams 1` (47 graphs, 38 forwards, 96
+fabric layout above, with the complete checkpoint and a draft carried in `dspark/`: export with
+compiled forwards, default kernel tuning, `--max-concurrency 4 --speculative-token-capacity 32
+--speculative-graph-budget 16 --online-mxfp8 --transfer-streams 1` (47 graphs, 38 forwards, 96 to 98
 minutes, 56 of them loading weights through rank zero), and manual serving with `flare run` on every
-host. Measured through the HTTP API with the recipe's default sampling and low reasoning effort:
-single-request decode of 20 to 30 tokens per second with 1.9 to 2.9 tokens per speculative round, 33
-tokens per second across two requests and 37 across four, cold prefill of 501 to 547 tokens per
-second at 21,000 to 296,000 prompt tokens, five of five planted facts retrieved from prompts of
-30,264, 118,863 and 295,853 tokens, 57 of 60 questions of a GSM8K subset, and correct tool calls,
-JSON output, reasoning separation and three-image input. The next token's top-20 log-probabilities
-differed between decode and prefill by at most 0.13 at 325 to 21,000 prompt tokens, within what two
-starts of one core differ by (0.13 to 0.16 for the first token after a cold prefill). A request's
-prefix-cache checkpoints each retain 16 to 19 KV pages beside the page per 2,048 tokens it fills, so
-these prompts with their checkpoints fill the 3,100 pages, and the server evicts earlier checkpoints
-to continue. With one pipelined exchange for each reduction and gather of a prefill chunk, one-shot
-reductions of decode rows, and one device a host for half the hosts, the same hosts prefilled 115 to
-123 tokens per second and decoded 18 to 24, from 171,000 graph nodes and 3,754 KV pages. Not
-exercised: prompts beyond 295,853 tokens with the complete checkpoint, DFlash2 and sliding-window
-DSpark drafts, prompt log-probabilities, and four and eight hosts with the complete checkpoint.
+host. Measured through the HTTP API with the recipe's default sampling and low reasoning effort, with
+the sliding-window draft (`--speculative-method dspark`): single-request decode of 22 to 34 tokens per
+second with 2.2 to 3.8 tokens per speculative round, 37 to 38 tokens per second across two requests
+and 40 to 42 across four, cold prefill of 486 to 546 tokens per second at 21,000 to 300,000 prompt
+tokens, five of five planted facts retrieved from prompts of 30,095, 117,668 and 299,772 tokens, 56,
+57 and 58 of 60 questions of a GSM8K subset in three runs, and correct tool calls, JSON output,
+reasoning separation and three-image input. With the full-context preview draft the same build
+decodes 20 to 30 tokens per second with 1.9 to 2.9 tokens per round, 33 across two requests and 37
+across four, and prefills the same. The next token's top-20 log-probabilities differed between
+decode and prefill by at most 0.13 at 320 to 21,000 prompt tokens, within what two starts of one
+core differ by (0.13 to 0.16 for the first token after a cold prefill). A request's prefix-cache
+checkpoints each retain 16 to 19 KV pages beside the page per 2,048 tokens it fills, so these prompts
+with their checkpoints fill the pages, and the server evicts earlier checkpoints to continue. With one
+pipelined exchange for each reduction and gather of a prefill chunk, one-shot reductions of decode
+rows, one device a host for half the hosts and the preview draft, the same hosts prefilled 115 to 123
+tokens per second and decoded 18 to 24, from 171,000 graph nodes and 3,754 KV pages. Not exercised:
+prompts beyond 299,772 tokens with the complete checkpoint, DFlash2 drafts, prompt log-probabilities,
+and four and eight hosts with the complete checkpoint.
 A copy of the checkpoint reduced to its first eight decoder layers runs the same path on four and on
-sixteen Sparks in minutes and is how changes to this recipe are rehearsed; on sixteen it prefills
-6,100 to 6,600 tokens per second and decodes 154, 212 across two requests and 358 across four.
+sixteen Sparks in minutes, with either draft, and is how changes to this recipe are rehearsed; on
+sixteen it prefills 6,100 to 6,600 tokens per second and decodes 154, 212 across two requests and 358
+across four.
 `tests/components/test_remote_history_roce_cuda.py` checks the gathered history, query heads,
 routed-expert pairs and both head exchanges on two to sixteen hosts,
 `tests/components/test_head_exchange_roce_cuda.py` compares the head exchanges at decode sizes, and
