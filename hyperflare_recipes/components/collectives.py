@@ -197,6 +197,45 @@ def _zero_addend(source):
     return value
 
 
+# Row shards that prepared sharded reductions scatter into and gather from while they are prepared, by
+# device and shape. Preparation runs one exchange at a time, and a traced forward allocates its own.
+_SHARD_EXAMPLES = {}
+
+
+def _shard_example(source, rows):
+    """Declaration storage for `rows` reduced rows of `source`'s row shape, shared by every reduction."""
+    key = (source.device, (rows, *source.shape[1:]), source.dtype)
+    value = _SHARD_EXAMPLES.get(key)
+    if value is None:
+        value = _SHARD_EXAMPLES[key] = torch.zeros(key[1], dtype=source.dtype, device=source.device)
+    return value
+
+
+def _roce_pipelined(runtime, tensor) -> bool:
+    """True when a RoCE reduction of `tensor` takes the pipelined two-shot path."""
+    uses_pipe = getattr(runtime, "_uses_pipe", None)
+    return callable(uses_pipe) and bool(uses_pipe(tensor.numel() * tensor.element_size()))
+
+
+# More rows than any operand holds: the part size of a gather that nothing bounds.
+_UNBOUNDED_ROWS = 1 << 62
+
+
+def _roce_part_rows(runtime, row_bytes, *, gathered=False):
+    """Rows of `row_bytes` that one RoCE exchange of a prefill-sized operand carries at its lowest cost.
+
+    Measured on sixteen DGX Sparks, 100 GbE, one rail per peer: a reduce-scatter or shard gather within
+    a quarter of the one-shot capacity, and a column gather whose gathered rows fit half of it, cost
+    least a row. Twice those sizes cost two to three times as much a row, and one exchange of a whole
+    4096-row chunk five to fourteen times. A reduction's part is a whole number of rows per rank.
+    A runtime that declares no one-shot capacity bounds no gather and shards no reduction.
+    """
+    capacity, world = getattr(runtime, "max_size", 0), runtime.world_size
+    if gathered:
+        return max(1, capacity // 2 // (row_bytes * world)) if capacity else _UNBOUNDED_ROWS
+    return capacity // 4 // (row_bytes * world) * world
+
+
 def _roce_supports_addend(runtime, source) -> bool:
     """True when this RoCE runtime fuses ``addend`` in-kernel for ``source``."""
     if not _accepts_keyword(getattr(runtime, "all_reduce", None), "addend"):
@@ -736,15 +775,18 @@ class PreparedReduceScatter:
 
     The reduced rows split into `world_size` equal shards and each rank keeps its own. The
     bootstrap owns the runtime, exchange group and coordinator; every participating rank declares
-    the same operation name and enters preparation together. RoCE also reduces FP32 rows.
+    the same operation name and enters preparation together. RoCE also reduces FP32 rows, and with
+    `has_addend` its plan also serves launches that add an addend to the sum inside the reduction
+    (`fused_addend`), as the sharded chunks of PreparedChunkedAllReduce do.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False, has_addend=False):
         import torch.distributed as dist
 
         self.runtime, self.output = runtime, output
         self.dma = False
         self.pcie = False
+        self.fused_addend = False
         self.concurrent_input = None
         # Traced forwards test this flag, never the runtime: compile workers see a runtime that
         # owns RDMA or IPC resources only as a placeholder.
@@ -755,7 +797,7 @@ class PreparedReduceScatter:
             self.handle = next(_HANDLES)
             _OWNERS[self.handle] = self
             return
-        if not self.fits(runtime, source, output):
+        if not self.fits(runtime, source, output, fp32=True):
             raise ValueError("row reductions require contiguous BF16 16-byte packs, or FP32 across RoCE,"
                              " dividing into this rank's shard within the runtime's capacity")
         self.dma = _dma(runtime)
@@ -783,10 +825,17 @@ class PreparedReduceScatter:
             def prepare(state):
                 return pcie.owner_prepared_call(state, inp=source, out=output)
         else:
-            self.plan = _roce_plan(runtime, coordinator, "AllReduce.reduce_scatter", source.dtype)
+            self.fused_addend = bool(has_addend and _accepts_keyword(getattr(runtime, "reduce_scatter", None), "addend"))
+            self.plan = (_roce_plan(runtime, coordinator, "AllReduce.reduce_scatter")
+                         if source.dtype is torch.bfloat16
+                         else _roce_plan(runtime, coordinator, "AllReduce.reduce_scatter", dtype=source.dtype))
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
+            zero_addend = _zero_addend(source) if self.fused_addend else None
 
             def prepare(state):
+                if zero_addend is not None:
+                    return PreparedCall(run=lambda: state.reduce_scatter(source, out=output, addend=zero_addend),
+                                        output=output, owners=(runtime, source, output, zero_addend))
                 return PreparedCall(run=lambda: state.reduce_scatter(source, out=output), output=output,
                                     owners=(runtime, source, output))
         declare(session, (self.plan.request(name=name, prepare_call=prepare,
@@ -795,15 +844,18 @@ class PreparedReduceScatter:
         _OWNERS[self.handle] = self
 
     @staticmethod
-    def fits(runtime, source, output):
-        """True when this runtime can split `source`'s rows into the shard `output` holds."""
+    def fits(runtime, source, output, *, fp32=False):
+        """True when this runtime can split `source`'s rows into the shard `output` holds.
+
+        `fp32` also admits FP32 rows, which RoCE reduces.
+        """
         if runtime is None or not row_shard_surfaces(runtime) or source.ndim < 1:
             return False
         rows, world = source.shape[0], runtime.world_size
         row_bytes = source.numel() // max(rows, 1) * source.element_size()
         return (rows % world == 0
                 and tuple(output.shape) == (rows // world, *source.shape[1:])
-                and (source.dtype is torch.bfloat16 or source.dtype is torch.float32 and _roce(runtime))
+                and (source.dtype is torch.bfloat16 or fp32 and source.dtype is torch.float32 and _roce(runtime))
                 and output.dtype is source.dtype
                 and source.is_contiguous() and output.is_contiguous()
                 and row_bytes % 16 == 0
@@ -1502,21 +1554,76 @@ class PreparedRowToColAllToAll:
         return output
 
 
+@torch.library.custom_op("flare::roce_chunked_all_gather", mutates_args=("output",))
+def _chunked_all_gather(source: torch.Tensor, output: torch.Tensor, dependencies: list[torch.Tensor],
+                        handle: int) -> None:
+    owner = _OWNERS[handle]
+    # One prepared gather supplies the plan; every chunk launches it over its own rows.
+    for begin, end in owner.bounds:
+        _gather_columns(source[begin:end], output[begin:end], owner.parts[0].handle)
+
+
+@_chunked_all_gather.register_fake
+def _fake_chunked_all_gather(source, output, dependencies, handle):
+    pass
+
+
+@torch.library.custom_op("flare::roce_chunked_all_gather_gated", mutates_args=("output",))
+def _chunked_all_gather_gated(source: torch.Tensor, gates: torch.Tensor, output: torch.Tensor,
+                              dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    # Each chunk reads its own gate: every rank skips the chunks whose gate is zero.
+    for index, (begin, end) in enumerate(owner.bounds):
+        _gather_columns(source[begin:end], output[begin:end], owner.parts[0].handle, gate=gates[index:index + 1])
+
+
+@_chunked_all_gather_gated.register_fake
+def _fake_chunked_all_gather_gated(source, gates, output, dependencies, handle):
+    pass
+
+
 class PreparedChunkedAllGather:
     """Column gathers of more rows than the channel's batch capacity, gathered in row chunks it accepts.
 
     Each chunk is a PreparedAllGather over contiguous row views of the source and output, so a channel sized
     for decode can also gather prefill activations; the chunks run in order on one stream.
+
+    Across RoCE hosts a chunk's gathered rows fit half of the one-shot capacity (`_roce_part_rows`), and
+    the chunks are launches of one prepared gather inside one operation of the traced forward, which
+    keeps a prefill forward's operation count independent of its row count. `dependencies` order
+    storage writes before the chunks. With `has_gate`, a call's `gates` (int32, one a chunk, the same
+    on every rank) skip the chunks whose gate is zero and leave their output rows unwritten.
+    `scale` multiplies a RoCE chunk's rows: every launch is a node of every captured graph whether
+    or not its gate is open, and a chunk of four times the rows costs about 1.4 times as much a row.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name):
+    launches = False
+
+    def __init__(self, source, output, *, runtime, session, coordinator, name, dependencies=(), has_gate=False,
+                 scale=1):
         rows = source.shape[0]
-        step = rows if runtime is None or _roce(runtime) else max(1, min(rows, runtime.max_batch_size))
+        roce = runtime is not None and _roce(runtime)
+        if runtime is None:
+            step = rows
+        elif roce:
+            step = min(rows, scale * _roce_part_rows(runtime, source[0].numel() * source.element_size(),
+                                                     gathered=True))
+        else:
+            step = max(1, min(rows, runtime.max_batch_size))
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
+        self.launches = roce and len(self.bounds) > 1
+        declared = self.bounds[:1] if self.launches else self.bounds
         self.parts = [PreparedAllGather(source[begin:end], output[begin:end], runtime=runtime, session=session,
-                                        coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}")
-                      for index, (begin, end) in enumerate(self.bounds)]
+                                        coordinator=coordinator, name=name if len(declared) == 1 else f"{name}.{index}",
+                                        dependencies=() if self.launches else dependencies, has_gate=has_gate)
+                      for index, (begin, end) in enumerate(declared)]
+        if has_gate and not all(part.gated for part in self.parts):
+            raise ValueError("gated chunks require a runtime whose gather reads a device gate")
+        self.dependencies = list(dependencies) if self.launches else []
         self.output = output
+        if self.launches:
+            self.handle = next(_HANDLES)
+            _OWNERS[self.handle] = self
 
     def functional(self, *, session):
         """Allocate one destination shared by the ordered row chunks."""
@@ -1525,15 +1632,25 @@ class PreparedChunkedAllGather:
             self.output = None
             for part in self.parts:
                 part.functional(session=session)
+        self.dependencies = []
         return self
 
-    def __call__(self, source):
-        output = self.output
+    def __call__(self, source, output=None, *, dependencies=(), gates=None):
+        if output is None:
+            output = self.output
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        for (begin, end), part in zip(self.bounds, self.parts, strict=True):
-            part(source[begin:end], output[begin:end])
+        if self.launches and gates is not None:
+            _chunked_all_gather_gated(source, gates, output, [*self.dependencies, *dependencies], self.handle)
+        elif self.launches:
+            _chunked_all_gather(source, output, [*self.dependencies, *dependencies], self.handle)
+        else:
+            for index, ((begin, end), part) in enumerate(zip(self.bounds, self.parts, strict=True)):
+                options = {"dependencies": dependencies} if dependencies else {}
+                if gates is not None:
+                    options["gate"] = gates[index:index + 1]
+                part(source[begin:end], output[begin:end], **options)
         return output
 
     def run_eager(self, source):
@@ -1542,9 +1659,47 @@ class PreparedChunkedAllGather:
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        for (begin, end), part in zip(self.bounds, self.parts, strict=True):
+        parts = self.parts * len(self.bounds) if self.launches else self.parts
+        for (begin, end), part in zip(self.bounds, parts, strict=True):
             part.run_eager(source[begin:end], output[begin:end])
         return output
+
+
+def _sharded_all_reduce_exec(owner, source, addend, output, shard):
+    # One prepared reduce-scatter and one prepared shard gather supply the plans every chunk launches.
+    runtime, world = owner.parts[0].runtime, owner.world
+    scatter, gather = owner.parts[0].plan, owner.gather.plan
+    for begin, end in owner.bounds:
+        # A shard gather returns the shards of the reduce-scatter it follows.
+        piece = shard[begin // world:end // world]
+        if addend is None:
+            runtime.reduce_scatter(source[begin:end], out=piece, plan=scatter)
+        else:
+            runtime.reduce_scatter(source[begin:end], out=piece, addend=addend[begin:end], plan=scatter)
+        runtime.gather_shards(piece, out=output[begin:end], plan=gather)
+
+
+# `dependencies` is an unread graph-ordering operand that orders preceding writes before the collectives.
+@torch.library.custom_op("flare::roce_sharded_all_reduce", mutates_args=("output", "shard"))
+def _sharded_all_reduce(source: torch.Tensor, output: torch.Tensor, shard: torch.Tensor,
+                        dependencies: list[torch.Tensor], handle: int) -> None:
+    _sharded_all_reduce_exec(_OWNERS[handle], source, None, output, shard)
+
+
+@_sharded_all_reduce.register_fake
+def _fake_sharded_all_reduce(source, output, shard, dependencies, handle):
+    pass
+
+
+@torch.library.custom_op("flare::roce_sharded_all_reduce_addend", mutates_args=("output", "shard"))
+def _sharded_all_reduce_addend(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor, shard: torch.Tensor,
+                               dependencies: list[torch.Tensor], handle: int) -> None:
+    _sharded_all_reduce_exec(_OWNERS[handle], source, addend, output, shard)
+
+
+@_sharded_all_reduce_addend.register_fake
+def _fake_sharded_all_reduce_addend(source, addend, output, shard, dependencies, handle):
+    pass
 
 
 class PreparedChunkedAllReduce:
@@ -1552,7 +1707,18 @@ class PreparedChunkedAllReduce:
 
     Each chunk is a PreparedAllReduce over contiguous row views of the source and output, so a channel sized
     for decode can also reduce prefill activations; the chunks run in order on one stream.
+
+    Across RoCE hosts, a reduction that would be one pipelined two-shot exchange and whose rows divide
+    among the ranks reduces instead in sharded chunks (`sharded`): each chunk reduce-scatters into row
+    shards and gathers the shards back, within a quarter of the one-shot capacity (`_roce_part_rows`).
+    The pipelined path is the same reduce-scatter and gather over the whole operand and returns the same
+    bits. The chunks are launches of one prepared reduce-scatter and one prepared shard gather inside
+    one operation of the traced forward, which keeps a prefill forward's operation count independent of
+    its row count; each launch is still a node of every captured graph, so an operand of several
+    pipelined exchanges keeps them.
     """
+
+    sharded = False
 
     def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False):
         rows = source.shape[0]
@@ -1562,6 +1728,11 @@ class PreparedChunkedAllReduce:
             step = min(rows, max(runtime.max_size, runtime.pipe_bytes) // row_bytes)
             if step < 1:
                 raise ValueError("one reduction row exceeds the RoCE channel capacity")
+            world = runtime.world_size
+            part = min(rows, _roce_part_rows(runtime, row_bytes))
+            if (part and rows == step and rows % world == 0 and _roce_pipelined(runtime, source)
+                    and source.dtype is torch.bfloat16 and row_shard_surfaces(runtime)):
+                self.sharded, self.world, step = True, world, part
         elif runtime is not None:
             from b12x.comm import pcie
 
@@ -1578,10 +1749,22 @@ class PreparedChunkedAllReduce:
                 while step > 1 and not accepts(source[:step]):
                     step = (step + 1) // 2
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
-        self.parts = [PreparedAllReduce(source[begin:end], output[begin:end], runtime=runtime, session=session,
-                                        coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}",
-                                        has_addend=has_addend)
-                      for index, (begin, end) in enumerate(self.bounds)]
+        if self.sharded:
+            begin, end = self.bounds[0]
+            shard = _shard_example(source, rows // world)
+            common = dict(runtime=runtime, session=session, coordinator=coordinator)
+            self.parts = [PreparedReduceScatter(source[begin:end], shard[begin // world:end // world],
+                                                name=f"{name}.scatter", has_addend=has_addend, **common)]
+            self.gather = PreparedGatherShards(shard[begin // world:end // world], output[begin:end],
+                                               name=f"{name}.gather", **common)
+            self.handle = next(_HANDLES)
+            _OWNERS[self.handle] = self
+        else:
+            self.parts = [PreparedAllReduce(source[begin:end], output[begin:end], runtime=runtime, session=session,
+                                            coordinator=coordinator,
+                                            name=name if len(self.bounds) == 1 else f"{name}.{index}",
+                                            has_addend=has_addend)
+                          for index, (begin, end) in enumerate(self.bounds)]
         self.fused_addend = all(part.fused_addend for part in self.parts)
         self.output = output
 
@@ -1590,12 +1773,16 @@ class PreparedChunkedAllReduce:
         if self.output is not None:
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
             self.output = None
-            for part in self.parts:
+            for part in (*self.parts, *((self.gather,) if self.sharded else ())):
                 part.functional(session=session)
         return self
 
     def __call__(self, source, output=None, *, parts=None, dependencies=(), addend=None):
-        if parts is None:
+        if self.sharded:
+            if parts is not None:
+                raise ValueError("a sharded reduction runs every chunk in one operation")
+            start_part, end_part = 0, len(self.bounds)
+        elif parts is None:
             start_part, end_part = 0, len(self.parts)
         else:
             start_part, end_part = parts
@@ -1613,6 +1800,15 @@ class PreparedChunkedAllReduce:
             else:
                 shape, stride, dtype = self.output_layout
                 output = torch.empty_strided((rows, *shape[1:]), stride, dtype=dtype, device=source.device)
+        if self.sharded:
+            if addend is not None and not self.fused_addend:
+                source, addend = source + addend, None
+            shard = torch.empty((rows // self.world, *source.shape[1:]), dtype=source.dtype, device=source.device)
+            if addend is None:
+                _sharded_all_reduce(source, output, shard, list(dependencies), self.handle)
+            else:
+                _sharded_all_reduce_addend(source, addend, output, shard, list(dependencies), self.handle)
+            return output
         prev = None
         for idx in range(start_part, end_part):
             begin, end = self.bounds[idx]

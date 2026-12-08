@@ -160,7 +160,7 @@ def remote_exchange(runtime, rank, rows, heads, dim, buffer):
     weighted = buffer("lse_weighted", (heads * rows, dim), torch.float32)
     shard = buffer("lse_shard", (heads // world * rows, dim), torch.float32)
     part = min(rows, sum_rows(runtime, heads, dim))
-    if PreparedReduceScatter.fits(runtime, weighted[:heads * part], shard[:heads // world * part]):
+    if PreparedReduceScatter.fits(runtime, weighted[:heads * part], shard[:heads // world * part], fp32=True):
         return dict(sums=(buffer("lse_every", (rows, world * heads), torch.float32), weighted, shard))
     width = pack_width(world, heads, dim)
     return dict(rank=rank, staging=(buffer("lse_send", (rows, width), torch.bfloat16),

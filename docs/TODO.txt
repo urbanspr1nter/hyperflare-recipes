@@ -232,16 +232,30 @@
     acceptance quality, and native core serving. Component and draft-body
     checks do not cover proposal sampling, verification, and acceptance together.
 
-[ ] Raise Kimi K3.1 prefill throughput with one rank per host. Sixteen DGX
-    Sparks prefill 115 to 122 tokens per second: about 0.45 s per decoder
-    layer for a 4096-token chunk. A RoCE reduction beyond the runtime's
-    one-shot capacity takes the pipelined path, which the head exchange
-    measured at about a hundred times the cost of parts within that capacity
-    at sixteen ranks; hidden-state and expert reductions of a prefill chunk
-    take that path. Measure which exchanges dominate a prefill graph, then
-    compare parts within the one-shot capacity, reduce-scatter into row shards
-    with a shard gather (--row-shard-prefill is rejected across hosts), and a
-    second RoCE rail.
+[ ] Return the graphs of Kimi K3.1 with one rank per host to their former
+    size. Prefill exchanges run in parts of about half a megabyte, which
+    sixteen DGX Sparks move at the 6 GB/s one RoCE rail gives a rank; each
+    part is a launch and so a node of every captured graph. Forty-seven
+    graphs hold 561,000 nodes and 409 MB a rank where one pipelined exchange
+    a reduction held 171,000 and 127 MB, a rank keeps about 3 GiB more host
+    memory for them, and serving has 2,602 KV pages where it had 3,754. A
+    pipelined RoCE reduction that costs sixteen ranks what its parts cost
+    alone, or one launch that carries several parts, would remove them. One
+    exchange of a 4096-row chunk costs five to fourteen times its parts; a
+    one-shot capacity of 8 MiB makes parts of four times the rows cost twice
+    as much a row; a shard gather over several reduce-scatters returns other
+    bits than the gather of each.
+
+[ ] Qualify Kimi K3.1 with one rank per host on hosts with two RoCE rails.
+    One rail bounds the prefill exchanges.
+
+[ ] Complete a sixteen-host Kimi K3.1 export that sends new state payloads
+    in one run. Rank zero reads fifteen export manifests at once, 5.4 GiB,
+    and receives fifteen 1.1 GB state payloads at once, 2.8 GiB, beside its
+    own prepared model; a DGX Spark has about 11 GiB then, and the export
+    ends when the host's memory guard stops it. Its repetition finds the
+    payloads cached and completes. Receiving a few ranks at a time bounds
+    both.
 
 [ ] Qualify Kimi K3.1 Pro with one rank per host beyond 302,602 prompt tokens
     with the complete checkpoint, and with DFlash2 and sliding-window DSpark

@@ -12,6 +12,7 @@ from hyperflare_recipes.components.collectives import (
     ConcurrentAllGather,
     ConcurrentGatherShards,
     PreparedAllGather,
+    PreparedChunkedAllGather,
     PreparedGatherShards,
     _island_row_shard,
     _roce,
@@ -171,9 +172,9 @@ class PreparedColumnPairGather:
             columns = first.shape[1] + 2 * second.shape[1]
             max_rows = (runtime.island_rs.max_elements // world) // columns if columns > 0 else 0
         elif _roce(runtime):
-            # Across hosts the packed pair is one row-major gather within the runtime's byte capacity.
+            # Across hosts the packed pair is one row-major chunked gather, which bounds its own launches.
             columns = first.shape[1] + 2 * second.shape[1]
-            max_rows = runtime.max_gather_bytes // (columns * 2) if columns > 0 else 0
+            max_rows = first.shape[0] if columns > 0 else 0
         else:
             columns = runtime.heads_per_rank * runtime.query_head_dim
             max_rows = runtime.max_batch_size
@@ -238,7 +239,8 @@ class PreparedColumnPairGather:
                 for index, (begin, end) in enumerate(self.bounds)
             )
         else:
-            self.parts = tuple(PreparedAllGather(self.send[:end - begin], self.received[:end - begin],
+            gather = PreparedChunkedAllGather if _roce(runtime) else PreparedAllGather
+            self.parts = tuple(gather(self.send[:end - begin], self.received[:end - begin],
                 runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.{index}")
                 for index, (begin, end) in enumerate(self.bounds))
         self.concurrent = None

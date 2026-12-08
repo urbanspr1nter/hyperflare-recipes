@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from hyperflare_recipes.components.collectives import PreparedAllGather
+from hyperflare_recipes.components.collectives import PreparedChunkedAllGather
 from hyperflare_recipes.components.fp8_indexer import PreparedFP8Indexer
 from hyperflare_recipes.components.planar_index_history import (
     PAGE_BYTES, PreparedPlanarIndexHistory, global_index_pages,
@@ -76,10 +76,12 @@ class PreparedQuerySelection:
         self.pages = storage.buffer("pages", (1, history.shape[0]), torch.int32)
         self.cache_pages = cache.shape[0] // 2
         if self.remote:
+            # Every rank's pages gather as columns of the global pages' bytes, which `history` already declares.
+            local_pages = history.shape[0] // shards.world
             self.history = PreparedRemoteIndexHistory(cache, metadata.page_table[0], self.end, shards.index,
-                storage.buffer("window", (shards.world, context.index_window // 64 * PAGE_BYTES), torch.uint8),
-                storage.buffer("counts", (shards.world,), torch.int64), history, runtime=context.records,
-                session=session, coordinator=context.coordinator, name=name + ".history")
+                storage.buffer("stage", (local_pages, PAGE_BYTES), torch.uint8),
+                history.view(local_pages, shards.world * PAGE_BYTES), history,
+                runtime=context.records, session=session, coordinator=context.coordinator, name=name + ".history")
         else:
             self.history = PreparedPlanarIndexHistory(cache, metadata.page_table[0], self.end,
                 shards.index, context.index_staging.tensor.view(-1, 64 * 132), context.index_staging.addresses,
@@ -102,7 +104,7 @@ class PreparedQuerySelection:
             indexer.functional(session=session, dynamic_cache=True)
             self.indexers[count] = indexer, lengths, selected
         self.send = self.local_selected.view(torch.bfloat16).view(self.local_rows, TOPK * 2)
-        self.gather = PreparedAllGather(self.send,
+        self.gather = PreparedChunkedAllGather(self.send,
             self.gathered.view(torch.bfloat16).view(self.local_rows, TOPK * shards.world * 2),
             runtime=context.selections, session=session, coordinator=context.coordinator,
             name=name + ".selected", dependencies=self._gather_dependencies(history))

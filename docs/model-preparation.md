@@ -1458,7 +1458,13 @@ and context parallelism spans every rank:
 
 - Hidden-state and expert reductions and the embedding, latent, vocabulary, draft-context and Markov
   gathers use the components of the one-host recipe, bound to that runtime. Reductions sum BF16 partial
-  sums; a prefill chunk reduces as one pipelined two-shot.
+  sums.
+- Prefill rows exchange in parts sized for the transport (`hyperflare_recipes/components/collectives.py`).
+  A reduction that would run as one pipelined two-shot reduce-scatters each part into row shards and
+  gathers the shards back, within a quarter of the runtime's one-shot capacity; a column gather runs in
+  chunks whose gathered rows fit half of it. The parts return the bits of the single exchange, and
+  each chunked exchange is one operation of the compiled forward that launches one prepared plan for
+  every part.
 - Routed-expert layers gather each rank's latent-down and router shards as one packed row for every
   row count and select experts with the prepared general router. The fused PCIe route exchange of
   decode rows is not used.
@@ -1471,12 +1477,12 @@ and context parallelism spans every rank:
   and remain for rows whose weighted partials exceed the reduce-scatter's capacity. The draft's
   attention combines the same way. Candidate selection uses the replicated fold.
 - Every prefill graph gathers the request's visible index keys and latent records from every rank
-  (`hyperflare_recipes/components/remote_history.py`), one variable-length gather per window of
-  `INDEX_WINDOW` local index keys and `RECORD_WINDOW` local records
-  (`hyperflare_recipes/recipes/kimi31/dcp.py`). Each rank scores its share of the chunk's queries over
-  the gathered index history, the ranks gather the selected positions, and attention addresses the
-  gathered records in place. Every window of the prepared context gathers in every prefill graph, so
-  a larger `--context` adds empty gathers to each sparse-attention layer.
+  (`hyperflare_recipes/components/remote_history.py`). Each rank packs its local history, and a
+  chunked column gather returns every rank's records in position order. A gate per chunk skips, on
+  every rank alike, the chunks past the visible history, so a prefill graph exchanges the history its
+  request can see and a larger `--context` adds only closed gates to each sparse-attention layer.
+  Each rank scores its share of the chunk's queries over the gathered index history, the ranks
+  gather the selected positions, and attention addresses the gathered records in place.
 - Collectives do not overlap local work on the auxiliary stream. Pipelined prefill halves,
   `--row-shard-prefill`, `--enable-offload`, a `--dcp-size` below the rank count, `--roce-ring` and
   `--roce-chain` are rejected or unavailable.
@@ -1487,36 +1493,44 @@ links to the snapshot's files beside the draft directory resolves to this recipe
 snapshot's placement.
 
 Resources on DGX Sparks. A GB10 shares 121.7 GiB between the host and the GPU, and a rank holds 86 GiB of
-weights with `--online-mxfp8`. During export rank zero also assembles every rank's executables and
-receives every rank's payload, and needs about 10 GiB more host memory than its peers at that point.
-`--speculative-graph-budget 16` (47 graphs in place of 78 at `--max-concurrency 4
---speculative-token-capacity 32`) and `--transfer-streams 2` (30 inbound streams in place of 120) keep
-rank zero above 7 GiB of available memory through the export. Serving sizes its KV pages from the
-memory that remains; `flare run --memory-limit=-12G` on every rank leaves each host about 12 GiB and
-7.6 million KV tokens.
+weights with `--online-mxfp8`. Every part of a prefill exchange is a launch in every captured graph: at
+`--max-concurrency 4 --speculative-token-capacity 32 --speculative-graph-budget 16`, 47 graphs hold
+561,000 nodes and 409 MB a rank, and a rank keeps about 3 GiB of host memory for them from capture on.
+During export rank zero also reads every peer's export manifest at once, 5.4 GiB for fifteen peers, and
+receives the payloads its cache lacks. It enters that stage with 11 GiB available and leaves it with
+4.8 GiB when only executables arrive (`--transfer-streams 1` keeps its receive buffers small). State
+payloads that changed arrive fifteen at a time and need 2.8 GiB more, which a DGX Spark does not have:
+the export that first sends them ends there with the payloads stored, and the same export, repeated,
+completes. Serving sizes its KV pages from the memory that remains; `flare run --memory-limit=-12G` on
+every rank leaves each host about 12 GiB and 2,602 KV pages, 5.3 million KV tokens.
 
 Qualification. Exercised on sixteen DGX Sparks (SM121) on two switches joined by an uplink, one RoCE
 rail per peer, with the complete checkpoint and the DSpark preview draft carried in `dspark/`: export
 with compiled forwards, default kernel tuning, `--max-concurrency 4 --speculative-token-capacity 32
---speculative-graph-budget 16 --online-mxfp8 --transfer-streams 2` (47 graphs, 38 forwards, 88
-minutes, 53 of them loading weights through rank zero), and manual serving with `flare run` on every
+--speculative-graph-budget 16 --online-mxfp8 --transfer-streams 1` (47 graphs, 38 forwards, 90
+minutes, 59 of them loading weights through rank zero), and manual serving with `flare run` on every
 host. Measured through the HTTP API with the recipe's default sampling and low reasoning effort:
-single-request decode of 18 to 24 tokens per second with 1.8 to 2.8 tokens per speculative round, 23
-tokens per second across two requests and 30 across four, cold prefill of 115 to 123 tokens per
-second at 21,000 to 302,000 prompt tokens, five of five planted facts retrieved from prompts of
-30,920, 119,516 and 302,602 tokens, 58 of 60 questions of a GSM8K subset, and correct tool calls,
+single-request decode of 19 to 24 tokens per second with 1.8 to 2.7 tokens per speculative round, 24
+tokens per second across two requests and 27 across four, cold prefill of 431 to 469 tokens per
+second at 21,000 to 304,000 prompt tokens, five of five planted facts retrieved from prompts of
+30,159, 120,357 and 303,756 tokens, 57 of 60 questions of a GSM8K subset, and correct tool calls,
 JSON output, reasoning separation and three-image input. The next token's top-20 log-probabilities
-differed between decode and prefill by at most 0.10 at 325 to 21,000 prompt tokens. A request's
-prefix-cache checkpoints each retain 16 to 19 KV pages beside the page per 2,048 tokens it fills, so
-300,000 prompt tokens with their checkpoints fill about 2,400 of the 3,754 pages; later requests
-evict them. Not exercised: prompts beyond 302,602 tokens with the complete checkpoint, DFlash2 and
-sliding-window DSpark drafts, prompt log-probabilities, four and eight hosts with the complete
+differed between decode and prefill by at most 0.14 in three runs at 320 to 21,000 prompt tokens.
+A request's prefix-cache checkpoints each retain 16 to 19 KV pages beside the page per 2,048 tokens
+it fills, so these prompts with their checkpoints fill the 2,602 pages, and the server evicts earlier
+checkpoints to continue. With one pipelined exchange for each reduction and gather of a
+prefill chunk the same hosts prefilled 115 to 123 tokens per second, from 171,000 graph nodes and
+3,754 KV pages. Not exercised: prompts beyond 303,756 tokens with the complete checkpoint, DFlash2
+and sliding-window DSpark drafts, prompt log-probabilities, four and eight hosts with the complete
 checkpoint, and hosts with two RoCE rails.
 A copy of the checkpoint reduced to its first eight decoder layers runs the same path on four and on
-sixteen Sparks in minutes and is how changes to this recipe are rehearsed.
+sixteen Sparks in minutes and is how changes to this recipe are rehearsed; it prefills 5,200 to
+5,800 tokens per second on sixteen.
 `tests/components/test_remote_history_roce_cuda.py` checks the gathered history, query heads,
-routed-expert pairs and both head exchanges on two to sixteen hosts, and
-`tests/components/test_head_exchange_roce_cuda.py` compares the head exchanges at decode sizes.
+routed-expert pairs and both head exchanges on two to sixteen hosts,
+`tests/components/test_head_exchange_roce_cuda.py` compares the head exchanges at decode sizes, and
+`tests/components/test_prefill_exchanges_roce_cuda.py` times each exchange of a prefill chunk as one
+operation and in parts and checks that both return the same bits.
 
 ### DFlash2 proposals
 

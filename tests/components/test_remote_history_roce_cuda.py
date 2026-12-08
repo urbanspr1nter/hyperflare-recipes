@@ -3,10 +3,10 @@
 
 """Replay the exchanges of a sparse-attention layer across RoCE hosts from one compiled forward.
 
-One captured graph gathers windowed record and index history, E4M3 query heads, padded head packs,
-weighted head sums and routed-expert column pairs through one RoCEnante runtime, as Kimi K3.1 prepares
-them across hosts.
-Replays change the visible history, including empty windows, and every rank checks every byte it
+One captured graph gathers record and index history in gated chunks, E4M3 query heads, padded head
+packs, weighted head sums and routed-expert column pairs through one RoCEnante runtime, as Kimi K3.1
+prepares them across hosts.
+Replays change the visible history, including an empty one, and every rank checks every byte it
 receives against the contents every rank derives from a shared seed.
 
 Run on every assigned host with FLARE_RUN_ROCE_TESTS=1, FLARE_TEST_RANK set to that host's rank,
@@ -40,8 +40,8 @@ from ignition.preparation.tuning import RecordedPreparationSession
 pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_ROCE_TESTS") != "1",
                                reason="requires assigned RoCE hosts")
 
-RECORD, PAGE, PAGES, COLUMNS = 576, 128, 11, 8
-RECORD_WINDOW, INDEX_WINDOW = 256, 512
+# A request of 32 model pages a rank: its record history takes several gated chunks at every rank count.
+RECORD, PAGE, PAGES, COLUMNS = 576, 128, 37, 32
 ROWS, DIM, QUERY = 6, 512, 576
 DOWN, ROUTER = 24, 4
 FP8 = torch.float8_e4m3fn
@@ -119,8 +119,7 @@ def test_shared_compiled_exchanges_deliver_every_ranks_bytes(tmp_path):
         assert width * 2 % 16 == 0 and width != (world - 1) * (DIM + 2)
         # The pipelined capacity holds every rank's weighted FP32 partials of one head each.
         runtime = create_roce_runtime(dist.group.WORLD, device, max_tokens=ROWS, pipe_tokens=2 * ROWS * world,
-            hidden_size=DIM, gather_bytes=max(2 << 20, ROWS * width * 2),
-            varlen_bytes=max(RECORD_WINDOW * RECORD, INDEX_WINDOW // 64 * PAGE_BYTES))
+            hidden_size=DIM, gather_bytes=max(2 << 20, ROWS * width * 2))
         arena = ScratchArena(device)
         own = torch.tensor([rank], dtype=torch.int64, device=device)
         records_cache = torch.zeros((PAGES, PAGE, RECORD), dtype=FP8, device=device)
@@ -130,14 +129,13 @@ def test_shared_compiled_exchanges_deliver_every_ranks_bytes(tmp_path):
                 coordinator=coordinator, compile_workers=1) as session:
             session.register_scratch(arena)
             forward = ExchangeForward((None,) * 6, rank, world, device)
-            counts = torch.zeros(world, dtype=torch.int64, device=device)
             history = PreparedRemoteHistory(records_cache, forward.table, forward.end, own,
-                torch.zeros((world, RECORD_WINDOW * RECORD), dtype=torch.uint8, device=device), counts,
+                torch.zeros((capacity, RECORD), dtype=torch.uint8, device=device), forward.records,
                 runtime=runtime, session=session, coordinator=coordinator, name="records").functional()
             index_history = PreparedRemoteIndexHistory(index_cache, forward.table, forward.end, own,
-                torch.zeros((world, INDEX_WINDOW // 64 * PAGE_BYTES), dtype=torch.uint8, device=device), counts,
-                forward.index, runtime=runtime, session=session, coordinator=coordinator,
-                name="index").functional()
+                torch.zeros((capacity // 64, PAGE_BYTES), dtype=torch.uint8, device=device),
+                forward.index.view(capacity // 64, world * PAGE_BYTES), forward.index,
+                runtime=runtime, session=session, coordinator=coordinator, name="index").functional()
             heads = PreparedAllGather(forward.queries, forward.gathered, runtime=runtime, session=session,
                 coordinator=coordinator, name="heads").functional(session=session)
             combine = PreparedLseReduceScatter(forward.partial, forward.lse, forward.attended, runtime=runtime,
@@ -155,8 +153,10 @@ def test_shared_compiled_exchanges_deliver_every_ranks_bytes(tmp_path):
                 buffers={}).functional(session=session)
             forward.history, forward.index_history, forward.heads = history, index_history, heads
             forward.combine, forward.sums, forward.pair = combine, sums, pair
-            assert len(history.gathers) == capacity // RECORD_WINDOW > 1
-            assert len(index_history.gathers) == capacity // INDEX_WINDOW > 1
+            # The record history takes several chunks at every rank count, the index history at eight or more.
+            record_step = history.gather.bounds[0][1]
+            assert history.gather.launches and len(history.gather.bounds) > 1
+            assert index_history.gather.launches == (len(index_history.gather.bounds) > 1)
             session.tune(show_progress=False)
             arena.release_preparation()
             roots = [str(tmp_path) if rank == 0 else None]
@@ -174,9 +174,9 @@ def test_shared_compiled_exchanges_deliver_every_ranks_bytes(tmp_path):
                 bound()
             graphs.append((graph, bound, forward))
 
-            positions_per_rank = capacity * world
-            ends = (positions_per_rank, 0, 1, world + 1, RECORD_WINDOW * world, RECORD_WINDOW * world + 3,
-                    INDEX_WINDOW * world - 1, 5 * PAGE * world + 77, positions_per_rank, 3)
+            context = capacity * world
+            ends = (context, 0, 1, world + 1, record_step * world, record_step * world + 3,
+                    2 * record_step * world - 1, 5 * PAGE * world + 77, context, 3)
             for iteration, end in enumerate(ends):
                 generator = torch.Generator().manual_seed(iteration)
                 table = torch.randperm(PAGES, generator=generator)[:COLUMNS].to(torch.int32)
@@ -206,7 +206,7 @@ def test_shared_compiled_exchanges_deliver_every_ranks_bytes(tmp_path):
                 local, owner = positions // world, positions % world
                 slots = table[local // PAGE].long() * PAGE + local % PAGE
                 expected = torch.stack([c["records"].view(-1, RECORD) for c in contents])[owner, slots]
-                received = forward.records.view(torch.uint8).cpu()[history.slots(positions)]
+                received = forward.records.view(torch.uint8).cpu()[:end]
                 assert torch.equal(received, expected), f"records at end {end}"
 
                 source = torch.stack([c["index"] for c in contents])[

@@ -330,7 +330,8 @@ class PreparationConfig(BasePreparationConfig):
 def remote_gather_bytes(config, model, world, *, slots, max_tokens):
     """Bytes of the largest contribution one rank makes to a fixed-size gather across hosts.
 
-    One RoCE runtime carries every gather and does not chunk them, so prefill gathers count whole chunks.
+    One RoCE runtime carries every gather. Components that chunk a prefill gather stay within this
+    capacity; the others gather whole prefill chunks, which these sizes count.
     Its receive slots hold at least 2 MiB, the least a one-shot reduction registers.
     """
     from .dcp import RECORD_BYTES
@@ -506,21 +507,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         is_exl3 = weights.config.text.get("quantization_config", {}).get("quant_method") == "exl3"
         if coordinator.spans_hosts:
             # Separate hosts share no memory. One RoCE runtime carries every reduction and gather in
-            # rank-serial order: decode rows reduce one-shot and prefill chunks as a pipelined two-shot.
+            # rank-serial order: decode rows reduce one-shot, and prefill chunks in sharded parts.
             # Context ranks gather each prefill layer's visible history instead of reading peer caches.
-            from hyperflare_recipes.recipes.kimi31.dcp import (
-                INDEX_WINDOW, PREFILL_ROWS, RECORD_WINDOW, AttentionConstants, ContextParallel,
-            )
+            from hyperflare_recipes.recipes.kimi31.dcp import PREFILL_ROWS, AttentionConstants, ContextParallel
             from .dcp import RECORD_BYTES, ContextShards
 
-            local_records = config.context // shard.world_size
-            record_window = math.gcd(local_records, RECORD_WINDOW)
-            index_window = math.gcd(local_records, INDEX_WINDOW)
             collective = create_roce_runtime(group, device, max_tokens=config.decode_tokens,
                 pipe_tokens=max_tokens, hidden_size=weights.config.hidden,
                 gather_bytes=remote_gather_bytes(config, weights.config, shard.world_size, slots=slots,
                                                  max_tokens=max_tokens),
-                varlen_bytes=max(record_window * RECORD_BYTES, index_window * 132), core_storage=core_storage)
+                core_storage=core_storage)
             prefill_collective = router_collective = route_collective = None
             vocabulary_collective = embedding_collective = prefill_route_collective = collective
             latent_runtimes = (collective,)
@@ -535,8 +531,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 coordinator=coordinator, peers=None,
                 attention_constants=AttentionConstants.allocate(
                     device, query_capacity=config.decode_tokens, prefill_rows=PREFILL_ROWS),
-                candidates=collective, selections=collective, remote=True, records=collective,
-                record_window=record_window, index_window=index_window)
+                candidates=collective, selections=collective, remote=True, records=collective)
         else:
             # Prefill activations reduce in chunks of the rows decode and verification already need a channel for: a
             # channel sized for whole prefill chunks would stage 448 MiB per rank for 4096 rows. With row-sharded

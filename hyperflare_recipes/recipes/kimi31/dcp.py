@@ -14,11 +14,6 @@ from hyperflare_recipes.recipes.kimi3.dcp import RECORD_BYTES as RECORD_BYTES, C
 
 TOPK = 2048
 PREFILL_ROWS = 128
-# Most local records, and local index keys, one rank contributes to one prefill history gather across
-# hosts. Each host's transport pins two receive rows of the larger window for every rank: 144 MiB at
-# sixteen ranks and these sizes.
-RECORD_WINDOW = 8192
-INDEX_WINDOW = 32768
 
 
 @dataclass(frozen=True)
@@ -64,12 +59,9 @@ class ContextParallel:
     groups: tuple = ()
     prefill_rows: int = PREFILL_ROWS
     # Ranks on separate hosts exchange through one RoCEnante runtime instead of CUDA IPC: `peers` is
-    # None, and every prefill graph gathers its layers' visible history through `records`, in windows
-    # of `record_window` local records and `index_window` local index keys.
+    # None, and every prefill graph gathers its layers' visible history through `records`.
     remote: bool = False
     records: object = None
-    record_window: int = 0
-    index_window: int = 0
 
 
 def index_pages(model_pages, output):

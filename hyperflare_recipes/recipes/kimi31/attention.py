@@ -87,8 +87,8 @@ class PreparedDSA(PreparedMLAProjection):
                 world = self.shards.world
                 self.history = PreparedRemoteHistory(cache, metadata.page_table[0], self.history_end,
                     self.shards.index,
-                    history_storage.buffer("window", (world, context.record_window * RECORD_BYTES), torch.uint8),
-                    history_storage.buffer("counts", (world,), torch.int64), runtime=context.records,
+                    history_storage.buffer("stage", (self.history_records.shape[0] // world, RECORD_BYTES), torch.uint8),
+                    self.history_records, runtime=context.records,
                     session=session, coordinator=coordinator, name=name + ".history")
             else:
                 self.history = PreparedInterleavedHistory(cache, metadata.page_table[0], self.history_end,
@@ -302,9 +302,7 @@ class PreparedDSA(PreparedMLAProjection):
                 elif history is not None:
                     records = history
                     pages = slots.clamp_min(0)
-                    if self.remote:
-                        pages = self.history.slots(pages)
-                    else:
+                    if not self.remote:
                         attention_deps = (self.history.completed,)
                 else:
                     records = part["gather"](owners, slots, counts)
