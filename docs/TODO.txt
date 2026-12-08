@@ -233,29 +233,32 @@
     checks do not cover proposal sampling, verification, and acceptance together.
 
 [ ] Return the graphs of Kimi K3.1 with one rank per host to their former
-    size. Prefill exchanges run in parts of about half a megabyte, which
-    sixteen DGX Sparks move at the 6 GB/s one RoCE rail gives a rank; each
-    part is a launch and so a node of every captured graph. Forty-seven
-    graphs hold 561,000 nodes and 409 MB a rank where one pipelined exchange
-    a reduction held 171,000 and 127 MB, a rank keeps about 3 GiB more host
-    memory for them, and serving has 2,602 KV pages where it had 3,754. A
-    pipelined RoCE reduction that costs sixteen ranks what its parts cost
-    alone, or one launch that carries several parts, would remove them. One
-    exchange of a 4096-row chunk costs five to fourteen times its parts; a
-    one-shot capacity of 8 MiB makes parts of four times the rows cost twice
-    as much a row; a shard gather over several reduce-scatters returns other
-    bits than the gather of each.
+    size. Prefill exchanges run in parts of about a megabyte; each part is a
+    launch and so a node of every captured graph. Forty-seven graphs hold
+    393,000 nodes and 287 MB a rank where one pipelined exchange a reduction
+    held 171,000 and 127 MB, a rank keeps about 1.5 GiB more host memory for
+    them, and serving has 3,100 KV pages where it had 3,754. A pipelined RoCE
+    reduction that costs sixteen ranks what its parts cost alone, or one
+    launch that carries several parts, would remove them. One exchange of a
+    4096-row chunk costs five to fourteen times its parts; parts half again
+    as large as a megabyte cost two to three times as much a row; a shard
+    gather over several reduce-scatters returns other bits than the gather of
+    each.
 
-[ ] Qualify Kimi K3.1 with one rank per host on hosts with two RoCE rails.
-    One rail bounds the prefill exchanges.
+[ ] Plan one rail a peer over both ConnectX-7 functions of a DGX Spark
+    without relying on subnets. Sixteen Sparks spread each host's peers over
+    its two PCIe links only because one host offers a single device, which
+    makes the transport plan one rail, and because the second functions of
+    two groups of hosts hold a subnet for each group. Two functions in common
+    subnets are striped as two rails, which takes two to four times as long
+    for the gathers of a prefill chunk.
 
-[ ] Complete a sixteen-host Kimi K3.1 export that sends new state payloads
-    in one run. Rank zero reads fifteen export manifests at once, 5.4 GiB,
-    and receives fifteen 1.1 GB state payloads at once, 2.8 GiB, beside its
-    own prepared model; a DGX Spark has about 11 GiB then, and the export
-    ends when the host's memory guard stops it. Its repetition finds the
-    payloads cached and completes. Receiving a few ranks at a time bounds
-    both.
+[ ] Return the memory of received export manifests on rank zero. A
+    sixteen-host Kimi K3.1 export receives three peers at a time, yet rank
+    zero's process grows by 8 GiB over fifteen peers and ends the stage with
+    4.3 GiB available on a DGX Spark; an export that also receives fifteen
+    new 1.1 GB state payloads has ended there when the host's memory guard
+    stopped it.
 
 [ ] Qualify Kimi K3.1 Pro with one rank per host beyond 302,602 prompt tokens
     with the complete checkpoint, and with DFlash2 and sliding-window DSpark

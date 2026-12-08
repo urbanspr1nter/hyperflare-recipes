@@ -1459,12 +1459,16 @@ and context parallelism spans every rank:
 - Hidden-state and expert reductions and the embedding, latent, vocabulary, draft-context and Markov
   gathers use the components of the one-host recipe, bound to that runtime. Reductions sum BF16 partial
   sums.
+- A reduction of decode rows runs two-shot from the size `TWO_SHOT_BYTES` names for the rank count
+  (`hyperflare_recipes/recipes/kimi31/dcp.py`): 32 KiB on sixteen ranks and 48 KiB on eight, in place
+  of RoCEnante's 1 MiB. One-shot, every rank sends its rows to every peer, which sixteen ranks pay
+  fifteen times: thirty-two rows of hidden states take 1.6 ms one-shot and 0.14 ms two-shot.
 - Prefill rows exchange in parts sized for the transport (`hyperflare_recipes/components/collectives.py`).
   A reduction that would run as one pipelined two-shot reduce-scatters each part into row shards and
-  gathers the shards back, within a quarter of the runtime's one-shot capacity; a column gather runs in
-  chunks whose gathered rows fit half of it. The parts return the bits of the single exchange, and
-  each chunked exchange is one operation of the compiled forward that launches one prepared plan for
-  every part.
+  gathers the shards back, and a column gather runs in chunks; a part's rows over all ranks fit half
+  of the runtime's one-shot capacity, about a megabyte. The parts return the bits of the single
+  exchange, and each chunked exchange is one operation of the compiled forward that launches one
+  prepared plan for every part.
 - Routed-expert layers gather each rank's latent-down and router shards as one packed row for every
   row count and select experts with the prepared general router. The fused PCIe route exchange of
   decode rows is not used.
@@ -1472,7 +1476,7 @@ and context parallelism spans every rank:
   partial outputs by weighted sums (`hyperflare_recipes/components/head_exchange.py`): the ranks gather
   their FP32 LSEs, each weights its partials by its share of every head's mass, and a reduce-scatter
   of the FP32 weighted partials over the heads leaves each rank its own head shard, rounded to BF16
-  once. Rows reduce in parts of at most a quarter of the runtime's one-shot capacity. The result
+  once. Rows reduce in parts of at most half of the runtime's one-shot capacity. The result
   equals the merge of all-gathered head packs, which carry fifteen times the bytes at sixteen ranks
   and remain for rows whose weighted partials exceed the reduce-scatter's capacity. The draft's
   attention combines the same way. Candidate selection uses the replicated fold.
@@ -1487,6 +1491,17 @@ and context parallelism spans every rank:
   `--row-shard-prefill`, `--enable-offload`, a `--dcp-size` below the rank count, `--roce-ring` and
   `--roce-chain` are rejected or unavailable.
 
+Fabric on DGX Sparks. A Spark reaches its switch port through two ConnectX-7 functions behind
+separate PCIe links. The transport gives every pair of ranks one rail when any rank offers one
+device, and routes it over the narrowest subnet the pair shares. Sixteen Sparks are qualified with the
+first function of every host in one subnet and the second functions of two groups of hosts in one
+subnet for each group, one host offering only its first function: pairs inside a group then use the
+second functions and pairs across groups the first, so each host's peers spread over both of its
+PCIe links. For the gathers of a 4096-row prefill chunk that layout takes 7, 4 and 6 ms where one
+function everywhere takes 25 to 59, 11 to 18 and 14 to 17 ms, and where both functions in common
+subnets, which the transport stripes as two rails, take 29 to 95, 15 to 27 and 21 to 26 ms; the
+reductions take 17 ms in all three.
+
 A speculative draft must lie in the checkpoint directory as `dspark/` (or `dflash2/` for DFlash2),
 because peers read checkpoints only through rank zero. Pass that directory as `MODEL`: a directory of
 links to the snapshot's files beside the draft directory resolves to this recipe and keeps the
@@ -1495,42 +1510,43 @@ snapshot's placement.
 Resources on DGX Sparks. A GB10 shares 121.7 GiB between the host and the GPU, and a rank holds 86 GiB of
 weights with `--online-mxfp8`. Every part of a prefill exchange is a launch in every captured graph: at
 `--max-concurrency 4 --speculative-token-capacity 32 --speculative-graph-budget 16`, 47 graphs hold
-561,000 nodes and 409 MB a rank, and a rank keeps about 3 GiB of host memory for them from capture on.
-During export rank zero also reads every peer's export manifest at once, 5.4 GiB for fifteen peers, and
-receives the payloads its cache lacks. It enters that stage with 11 GiB available and leaves it with
-4.8 GiB when only executables arrive (`--transfer-streams 1` keeps its receive buffers small). State
-payloads that changed arrive fifteen at a time and need 2.8 GiB more, which a DGX Spark does not have:
-the export that first sends them ends there with the payloads stored, and the same export, repeated,
-completes. Serving sizes its KV pages from the memory that remains; `flare run --memory-limit=-12G` on
-every rank leaves each host about 12 GiB and 2,602 KV pages, 5.3 million KV tokens.
+393,000 nodes and 287 MB a rank, and a rank keeps about 1.5 GiB of host memory for them from capture on.
+During export rank zero also receives every peer's export manifest, 234 MB of JSON that lists every
+span of the peer's weights, and the payloads its cache lacks. Its process grows by 8 GiB over fifteen
+peers: it enters that stage with 12 GiB available and leaves it with 4.3 GiB (`--transfer-streams 1`
+keeps its receive buffers small). Serving sizes its KV pages from the memory that remains;
+`flare run --memory-limit=-12G` on every rank leaves each host about 12 GiB and 3,100 KV pages, 6.3
+million KV tokens.
 
-Qualification. Exercised on sixteen DGX Sparks (SM121) on two switches joined by an uplink, one RoCE
-rail per peer, with the complete checkpoint and the DSpark preview draft carried in `dspark/`: export
-with compiled forwards, default kernel tuning, `--max-concurrency 4 --speculative-token-capacity 32
---speculative-graph-budget 16 --online-mxfp8 --transfer-streams 1` (47 graphs, 38 forwards, 90
-minutes, 59 of them loading weights through rank zero), and manual serving with `flare run` on every
+Qualification. Exercised on sixteen DGX Sparks (SM121) on two switches joined by an uplink, in the
+fabric layout above, with the complete checkpoint and the DSpark preview draft carried in `dspark/`:
+export with compiled forwards, default kernel tuning, `--max-concurrency 4 --speculative-token-capacity
+32 --speculative-graph-budget 16 --online-mxfp8 --transfer-streams 1` (47 graphs, 38 forwards, 96
+minutes, 56 of them loading weights through rank zero), and manual serving with `flare run` on every
 host. Measured through the HTTP API with the recipe's default sampling and low reasoning effort:
-single-request decode of 19 to 24 tokens per second with 1.8 to 2.7 tokens per speculative round, 24
-tokens per second across two requests and 27 across four, cold prefill of 431 to 469 tokens per
-second at 21,000 to 304,000 prompt tokens, five of five planted facts retrieved from prompts of
-30,159, 120,357 and 303,756 tokens, 57 of 60 questions of a GSM8K subset, and correct tool calls,
+single-request decode of 20 to 30 tokens per second with 1.9 to 2.9 tokens per speculative round, 33
+tokens per second across two requests and 37 across four, cold prefill of 501 to 547 tokens per
+second at 21,000 to 296,000 prompt tokens, five of five planted facts retrieved from prompts of
+30,264, 118,863 and 295,853 tokens, 57 of 60 questions of a GSM8K subset, and correct tool calls,
 JSON output, reasoning separation and three-image input. The next token's top-20 log-probabilities
-differed between decode and prefill by at most 0.14 in three runs at 320 to 21,000 prompt tokens.
-A request's prefix-cache checkpoints each retain 16 to 19 KV pages beside the page per 2,048 tokens
-it fills, so these prompts with their checkpoints fill the 2,602 pages, and the server evicts earlier
-checkpoints to continue. With one pipelined exchange for each reduction and gather of a
-prefill chunk the same hosts prefilled 115 to 123 tokens per second, from 171,000 graph nodes and
-3,754 KV pages. Not exercised: prompts beyond 303,756 tokens with the complete checkpoint, DFlash2
-and sliding-window DSpark drafts, prompt log-probabilities, four and eight hosts with the complete
-checkpoint, and hosts with two RoCE rails.
+differed between decode and prefill by at most 0.13 at 325 to 21,000 prompt tokens, within what two
+starts of one core differ by (0.13 to 0.16 for the first token after a cold prefill). A request's
+prefix-cache checkpoints each retain 16 to 19 KV pages beside the page per 2,048 tokens it fills, so
+these prompts with their checkpoints fill the 3,100 pages, and the server evicts earlier checkpoints
+to continue. With one pipelined exchange for each reduction and gather of a prefill chunk, one-shot
+reductions of decode rows, and one device a host for half the hosts, the same hosts prefilled 115 to
+123 tokens per second and decoded 18 to 24, from 171,000 graph nodes and 3,754 KV pages. Not
+exercised: prompts beyond 295,853 tokens with the complete checkpoint, DFlash2 and sliding-window
+DSpark drafts, prompt log-probabilities, and four and eight hosts with the complete checkpoint.
 A copy of the checkpoint reduced to its first eight decoder layers runs the same path on four and on
-sixteen Sparks in minutes and is how changes to this recipe are rehearsed; it prefills 5,200 to
-5,800 tokens per second on sixteen.
+sixteen Sparks in minutes and is how changes to this recipe are rehearsed; on sixteen it prefills
+6,100 to 6,600 tokens per second and decodes 154, 212 across two requests and 358 across four.
 `tests/components/test_remote_history_roce_cuda.py` checks the gathered history, query heads,
 routed-expert pairs and both head exchanges on two to sixteen hosts,
 `tests/components/test_head_exchange_roce_cuda.py` compares the head exchanges at decode sizes, and
 `tests/components/test_prefill_exchanges_roce_cuda.py` times each exchange of a prefill chunk as one
-operation and in parts and checks that both return the same bits.
+operation and in parts, checks that both return the same bits, and times and digests the reduction
+of decode rows one-shot and two-shot.
 
 ### DFlash2 proposals
 

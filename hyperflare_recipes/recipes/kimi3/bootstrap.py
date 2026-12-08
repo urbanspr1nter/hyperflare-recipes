@@ -507,16 +507,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         is_exl3 = weights.config.text.get("quantization_config", {}).get("quant_method") == "exl3"
         if coordinator.spans_hosts:
             # Separate hosts share no memory. One RoCE runtime carries every reduction and gather in
-            # rank-serial order: decode rows reduce one-shot, and prefill chunks in sharded parts.
+            # rank-serial order: a few decode rows reduce one-shot, more two-shot, and prefill chunks in
+            # sharded parts.
             # Context ranks gather each prefill layer's visible history instead of reading peer caches.
-            from hyperflare_recipes.recipes.kimi31.dcp import PREFILL_ROWS, AttentionConstants, ContextParallel
+            from hyperflare_recipes.recipes.kimi31.dcp import (
+                PREFILL_ROWS, TWO_SHOT_BYTES, AttentionConstants, ContextParallel,
+            )
             from .dcp import RECORD_BYTES, ContextShards
 
             collective = create_roce_runtime(group, device, max_tokens=config.decode_tokens,
                 pipe_tokens=max_tokens, hidden_size=weights.config.hidden,
                 gather_bytes=remote_gather_bytes(config, weights.config, shard.world_size, slots=slots,
                                                  max_tokens=max_tokens),
-                core_storage=core_storage)
+                core_storage=core_storage, two_shot_bytes=TWO_SHOT_BYTES.get(shard.world_size))
             prefill_collective = router_collective = route_collective = None
             vocabulary_collective = embedding_collective = prefill_route_collective = collective
             latent_runtimes = (collective,)

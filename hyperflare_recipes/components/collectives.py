@@ -222,18 +222,21 @@ _UNBOUNDED_ROWS = 1 << 62
 
 
 def _roce_part_rows(runtime, row_bytes, *, gathered=False):
-    """Rows of `row_bytes` that one RoCE exchange of a prefill-sized operand carries at its lowest cost.
+    """Rows of `row_bytes` that one part of a chunked RoCE exchange carries at its lowest cost.
 
-    Measured on sixteen DGX Sparks, 100 GbE, one rail per peer: a reduce-scatter or shard gather within
-    a quarter of the one-shot capacity, and a column gather whose gathered rows fit half of it, cost
-    least a row. Twice those sizes cost two to three times as much a row, and one exchange of a whole
-    4096-row chunk five to fourteen times. A reduction's part is a whole number of rows per rank.
-    A runtime that declares no one-shot capacity bounds no gather and shards no reduction.
+    Measured on sixteen DGX Sparks, 100 GbE, one rail a peer with each rank's peers spread over its two
+    PCIe links: a reduce-scatter with its shard gather, and a column gather, cost least a row when the
+    part's rows over all ranks fit half of the one-shot capacity, about a megabyte. A reduction in parts
+    of half that size takes a tenth longer with twice the launches; parts half again as large take two
+    to three times as long, and one exchange of a whole 4096-row chunk five to fourteen times. A
+    reduction's part is a whole number of rows per rank. A runtime that declares no one-shot capacity
+    bounds no gather and shards no reduction.
     """
     capacity, world = getattr(runtime, "max_size", 0), runtime.world_size
+    rows = capacity // 2 // (row_bytes * world)
     if gathered:
-        return max(1, capacity // 2 // (row_bytes * world)) if capacity else _UNBOUNDED_ROWS
-    return capacity // 4 // (row_bytes * world) * world
+        return max(1, rows) if capacity else _UNBOUNDED_ROWS
+    return rows * world
 
 
 def _roce_supports_addend(runtime, source) -> bool:
@@ -1710,7 +1713,7 @@ class PreparedChunkedAllReduce:
 
     Across RoCE hosts, a reduction that would be one pipelined two-shot exchange and whose rows divide
     among the ranks reduces instead in sharded chunks (`sharded`): each chunk reduce-scatters into row
-    shards and gathers the shards back, within a quarter of the one-shot capacity (`_roce_part_rows`).
+    shards and gathers the shards back, within half of the one-shot capacity (`_roce_part_rows`).
     The pipelined path is the same reduce-scatter and gather over the whole operand and returns the same
     bits. The chunks are launches of one prepared reduce-scatter and one prepared shard gather inside
     one operation of the traced forward, which keeps a prefill forward's operation count independent of

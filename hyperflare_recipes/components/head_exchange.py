@@ -19,7 +19,7 @@ Weighted sums: the ranks all-gather their LSEs alone, each weights its partials 
 share of every head's combined mass, and a reduce-scatter over the heads sums the
 weighted partials and leaves each rank its own shard. A rank receives only its shard.
 The weighted partials cross as FP32 and round to BF16 once, after the sum, as a pack
-merge does. Rows reduce in parts of at most a quarter of the runtime's one-shot
+merge does. Rows reduce in parts of at most half of the runtime's one-shot
 capacity: parts of more than half the capacity cost three times as much a row at
 sixteen ranks, and a reduce-scatter beyond the capacity takes the pipelined path at
 about a hundred times.
@@ -144,8 +144,8 @@ def weigh(partial, share):
 
 
 def sum_rows(runtime, heads, dim):
-    """Rows whose weighted FP32 partials one reduce-scatter sums within a quarter of the one-shot capacity."""
-    return max(1, runtime.max_size // 4 // (heads * dim * 4))
+    """Rows whose weighted FP32 partials one reduce-scatter sums within half of the one-shot capacity."""
+    return max(1, runtime.max_size // 2 // (heads * dim * 4))
 
 
 def remote_exchange(runtime, rank, rows, heads, dim, buffer):

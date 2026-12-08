@@ -1,24 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Time the exchanges of one Kimi K3.1 prefill chunk across RoCE hosts, each in its own captured graph.
+"""Time the exchanges of Kimi K3.1 across RoCE hosts, each in its own captured graph.
 
 A prefill chunk of 4096 rows reduces hidden states (7168 BF16 columns) after attention and after the
 routed experts, reduces the experts' latent output (3584 columns), gathers latent-down and router
 shards as one packed row, gathers column shards and selected positions, and gathers the visible
 history in gated chunks. This file replays each of those exchanges alone, as one operation and as the
 chunked components prepare it across hosts, prints the time of one replay (run pytest with -s), and
-checks that the chunked form returns the bits of the single operation.
+checks that the chunked form returns the bits of the single operation. It also times the reduction
+of one to sixty-four decode rows as one operation, which the runtime runs one-shot or two-shot by
+its threshold.
 
 Run on every assigned host with FLARE_RUN_ROCE_TESTS=1, FLARE_TEST_RANK set to that host's rank,
 FLARE_TEST_WORLD set to the rank count (2, 4, 8 or 16; default 2), and the same
 FLARE_TEST_RENDEZVOUS=tcp://ADDRESS:PORT. FLARE_TEST_ROCE_OPTIONS holds a JSON object of RoCEnante
 constructor arguments, such as {"pipe_chunk_bytes": 262144}, to measure their effect, and
 FLARE_TEST_ONE_SHOT_BYTES sets the one-shot capacity, from which the chunked components size their parts.
-FLARE_TEST_HISTORY_SCALE sets the rows of a history chunk in chunks of least cost.
+FLARE_TEST_HISTORY_SCALE sets the rows of a history chunk in chunks of least cost, and FLARE_TEST_RAIL
+restricts the transport to the one device of that index among those the host offers.
+FLARE_TEST_PIPE_THRESHOLD sets the size from which an all-reduce takes the two-shot path; the
+reductions of decode rows at the end of the report show what it changes.
 """
 
 from datetime import timedelta
+import hashlib
 import json
 import os
 import socket
@@ -48,6 +54,9 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_ROCE_TESTS") != "1",
 
 ROWS, HIDDEN, LATENT, EXPERTS = 4096, 7168, 3584, 896
 DECODE_ROWS = 128
+DECODE_REDUCTIONS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64)
+# Replays of one measurement of a decode reduction, which takes a fraction of a millisecond.
+DECODE_REPLAYS = 200
 # One rank's records of a history of HISTORY_ROWS positions per rank, RECORD bytes each.
 HISTORY_ROWS, RECORD = 16384, 576
 FP8 = torch.float8_e4m3fn
@@ -66,6 +75,14 @@ def runtime_for(group, device, world):
     options.update(json.loads(os.environ.get("FLARE_TEST_ROCE_OPTIONS", "{}")))
     if "FLARE_TEST_ONE_SHOT_BYTES" in os.environ:
         options["max_size"] = int(os.environ["FLARE_TEST_ONE_SHOT_BYTES"])
+    if "FLARE_TEST_PIPE_THRESHOLD" in os.environ:
+        options["pipe_threshold"] = int(os.environ["FLARE_TEST_PIPE_THRESHOLD"])
+    if "FLARE_TEST_RAIL" in os.environ:
+        devices = devices[int(os.environ["FLARE_TEST_RAIL"]):][:1]
+    # Ranks below FLARE_TEST_ONE_DEVICE_RANKS offer only their last device, as hosts whose other device
+    # holds no address do; the transport then routes one rail a peer over the narrowest common subnet.
+    if int(os.environ["FLARE_TEST_RANK"]) < int(os.environ.get("FLARE_TEST_ONE_DEVICE_RANKS", "0")):
+        devices = devices[-1:]
     return roce.AllReduce(exchange_group=group, device=device, hca_names=[name for name, _ in devices],
                           gid_indices=[gid for _, gid in devices], **options)
 
@@ -188,6 +205,15 @@ def test_prefill_exchanges_report_replay_time():
             forwards[f"latent-down and router pair gather, {pair_parts} parts"] = Exchange(
                 paired, down=down, router=router, gathered=gathered, logits=logits)
 
+            # Decode rows reduce as one operation: one-shot below the two-shot threshold, where every rank
+            # sends its rows to every peer, and two-shot from it.
+            for rows in DECODE_REDUCTIONS:
+                source, total = zeros(rows, HIDDEN), zeros(rows, HIDDEN)
+                op = PreparedAllReduce(source, total, name=f"decode{rows}", **common).functional(session=session)
+                path = "two-shot" if runtime._uses_pipe(source.numel() * 2) else "one-shot"
+                forwards[f"decode reduction of {rows} hidden rows, {path}"] = Exchange(
+                    lambda e, op=op: op(e.source, e.result), source=source, result=total)
+
             # Each rank's packed records gather as columns in chunks; a gate per chunk skips the chunks
             # past the visible history.
             packed, records = zeros(HISTORY_ROWS, RECORD, dtype=FP8), zeros(HISTORY_ROWS, RECORD * world, dtype=FP8)
@@ -221,6 +247,9 @@ def test_prefill_exchanges_report_replay_time():
                 graphs[name] = graph
 
             hidden.copy_(contribution(rank, (ROWS, HIDDEN), 1))
+            for name, forward in forwards.items():
+                if name.startswith("decode reduction"):
+                    forward.source.copy_(contribution(rank, tuple(forward.source.shape), 9))
             addend.copy_(contribution(rank, (ROWS, HIDDEN), 2))
             latent.copy_(contribution(rank, (ROWS, LATENT), 3))
             down.copy_(contribution(rank, (ROWS, LATENT // world), 4))
@@ -253,12 +282,13 @@ def test_prefill_exchanges_report_replay_time():
                         assert torch.equal(result, references[kind]), name
                     else:
                         references[kind] = result
+                replays = DECODE_REPLAYS if name.startswith("decode") else REPLAYS
                 dist.barrier()
                 started = time.perf_counter()
-                for _ in range(REPLAYS):
+                for _ in range(replays):
                     graph.replay()
                 torch.cuda.synchronize(device)
-                report.append((label or name, (time.perf_counter() - started) / REPLAYS * 1e3))
+                report.append((label or name, (time.perf_counter() - started) / replays * 1e3))
 
             # Twice, in opposite orders, to expose any effect of what ran before.
             for order in (list(forwards), list(reversed(forwards))):
@@ -280,6 +310,21 @@ def test_prefill_exchanges_report_replay_time():
                     else:
                         measure(name)
 
+            for name, forward in forwards.items():
+                if name.startswith("decode reduction"):
+                    shape = tuple(forward.source.shape)
+                    partials = torch.stack([contribution(peer, shape, 9).float() for peer in range(world)])
+                    summed = partials.sum(0)
+                    result = forward.result.cpu()
+                    torch.testing.assert_close(result.float(), summed, rtol=2e-2, atol=2e-2)
+                    # The sum of the partials in rank order, in FP32, rounded to BF16 once.
+                    ordered = torch.zeros(shape, dtype=torch.float32)
+                    for partial in partials:
+                        ordered += partial
+                    exact = float((result == ordered.bfloat16()).float().mean())
+                    digest = hashlib.sha256(result.view(torch.int16).numpy().tobytes()).hexdigest()[:12]
+                    print(f"DECODE REDUCTION rank {rank} world {world}: {name}: {digest},"
+                          f" {100 * exact:.2f}% equal to the rank-ordered FP32 sum rounded once", flush=True)
             expected = torch.stack([contribution(peer, (ROWS, HIDDEN), 1).float() for peer in range(world)]).sum(0)
             torch.testing.assert_close(references["hidden reduction"].float(), expected, rtol=2e-2, atol=2e-2)
             assert torch.equal(gathered.cpu(), torch.cat(
@@ -289,7 +334,8 @@ def test_prefill_exchanges_report_replay_time():
             half = len(report) // 2
             again = dict(report[half:])
             print(f"PREFILL EXCHANGE rank {rank} world {world}: one-shot capacity {runtime.max_size} bytes,"
-                  f" pinned region {runtime.region_numel} bytes", flush=True)
+                  f" pinned region {runtime.region_numel} bytes, {runtime.rail_count} rails on"
+                  f" {','.join(runtime.hca_names)}", flush=True)
             for name, milliseconds in report[:half]:
                 print(f"PREFILL EXCHANGE rank {rank} world {world}: {milliseconds:9.3f} ms and"
                       f" {again[name]:9.3f} ms  {name}", flush=True)

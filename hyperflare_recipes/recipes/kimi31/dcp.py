@@ -14,6 +14,11 @@ from hyperflare_recipes.recipes.kimi3.dcp import RECORD_BYTES as RECORD_BYTES, C
 
 TOPK = 2048
 PREFILL_ROWS = 128
+# Bytes from which a reduction across hosts runs two-shot, by rank count, where DGX Sparks measured a
+# size below RoCEnante's default of 1 MiB. A one-shot reduction sends each rank's rows to every peer:
+# on sixteen ranks eight rows of 7168 BF16 values take 0.23 ms and thirty-two 1.6 ms, against 0.08 and
+# 0.14 ms two-shot, and the two cost the same at two rows; on eight ranks they meet at three rows.
+TWO_SHOT_BYTES = {8: 48 << 10, 16: 32 << 10}
 
 
 @dataclass(frozen=True)
