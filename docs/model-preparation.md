@@ -1527,9 +1527,9 @@ host. Measured through the HTTP API with the recipe's default sampling and low r
 the sliding-window draft (`--speculative-method dspark`): single-request decode of 22 to 34 tokens per
 second with 2.2 to 3.8 tokens per speculative round, 37 to 38 tokens per second across two requests
 and 40 to 42 across four, cold prefill of 486 to 546 tokens per second at 21,000 to 300,000 prompt
-tokens, five of five planted facts retrieved from prompts of 30,095, 117,668 and 299,772 tokens, 56,
-57 and 58 of 60 questions of a GSM8K subset in three runs, and correct tool calls, JSON output,
-reasoning separation and three-image input. With the full-context preview draft the same build
+tokens and of 422 over a prompt of 1,016,313 tokens, five of five planted facts retrieved from each of
+prompts of 30,095, 117,668, 299,772 and 1,016,313 tokens, 56, 57 and 58 of 60 questions of a GSM8K
+subset in three runs, and correct tool calls, JSON output, reasoning separation and three-image input. With the full-context preview draft the same build
 decodes 20 to 30 tokens per second with 1.9 to 2.9 tokens per round, 33 across two requests and 37
 across four, and prefills the same. The next token's top-20 log-probabilities differed between
 decode and prefill by at most 0.13 at 320 to 21,000 prompt tokens, within what two starts of one
@@ -1539,8 +1539,7 @@ with their checkpoints fill the pages, and the server evicts earlier checkpoints
 pipelined exchange for each reduction and gather of a prefill chunk, one-shot reductions of decode
 rows, one device a host for half the hosts and the preview draft, the same hosts prefilled 115 to 123
 tokens per second and decoded 18 to 24, from 171,000 graph nodes and 3,754 KV pages. Not exercised:
-prompts beyond 299,772 tokens with the complete checkpoint, DFlash2 drafts, prompt log-probabilities,
-and four and eight hosts with the complete checkpoint.
+DFlash2 drafts, prompt log-probabilities, and four and eight hosts with the complete checkpoint.
 A copy of the checkpoint reduced to its first eight decoder layers runs the same path on four and on
 sixteen Sparks in minutes, with either draft, and is how changes to this recipe are rehearsed; on
 sixteen it prefills 6,100 to 6,600 tokens per second and decodes 154, 212 across two requests and 358

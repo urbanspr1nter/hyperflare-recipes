@@ -253,12 +253,13 @@
     subnets are striped as two rails, which takes two to four times as long
     for the gathers of a prefill chunk.
 
-[ ] Qualify Kimi K3.1 Pro with one rank per host beyond 299,772 prompt tokens
-    with the complete checkpoint, and with DFlash2 drafts and prompt
-    log-probabilities. Every sparse layer of every prefill
-    graph gathers the whole visible history, 708 bytes per position, and
-    interleaves the index keys with a copy sized by the prepared context;
-    compare with gathering only the positions a chunk adds.
+[ ] Qualify Kimi K3.1 Pro with one rank per host with DFlash2 drafts and
+    prompt log-probabilities. A prompt of 1,016,313 tokens prefills at 422
+    tokens per second where prompts to 300,000 tokens prefill at 486 to 546.
+    Every sparse layer of every prefill graph gathers the whole visible
+    history, 708 bytes per position, and interleaves the index keys with a
+    copy sized by the prepared context; compare with gathering only the
+    positions a chunk adds.
 
 [ ] Shorten the weight load of a sixteen-host Kimi K3.1 export. Peers receive
     about 31 MB/s each with two transfer streams and 41 MB/s with eight
