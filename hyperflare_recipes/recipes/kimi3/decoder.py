@@ -356,12 +356,16 @@ class PreparedLatentMoE:
                 session=session, name=name + ".expert_rs",
             )
             self._concurrent_expert_rs_op = (
-                PreparedReduceScatter(
-                    expert_output_chunk, expert_shard, runtime=rs_runtime, coordinator=coordinator,
-                    session=session, name=name + ".expert_rs.concurrent", concurrent=True,
+                self.expert_rs
+                if (self.pipelined and _roce(rs_runtime))
+                else (
+                    PreparedReduceScatter(
+                        expert_output_chunk, expert_shard, runtime=rs_runtime, coordinator=coordinator,
+                        session=session, name=name + ".expert_rs.concurrent", concurrent=True,
+                    )
+                    if self.pipelined
+                    else None
                 )
-                if self.pipelined
-                else None
             )
             self.expert_a2a = PreparedRowToColAllToAll(
                 expert_shard, up_input, runtime=runtime, coordinator=coordinator,
@@ -839,21 +843,29 @@ class PreparedDecoder:
                     )
                     for j in range(n_sub)
                 )
-                crs_ops = tuple(
-                    PreparedReduceScatter(
-                        source[j * reduce_step:(j + 1) * reduce_step], shard_sub,
-                        runtime=rs_runtime, coordinator=coordinator, session=session,
-                        name=f"{prefix}.crs.{j}", concurrent=True,
+                crs_ops = (
+                    rs_parts
+                    if _roce(rs_runtime)
+                    else tuple(
+                        PreparedReduceScatter(
+                            source[j * reduce_step:(j + 1) * reduce_step], shard_sub,
+                            runtime=rs_runtime, coordinator=coordinator, session=session,
+                            name=f"{prefix}.crs.{j}", concurrent=True,
+                        )
+                        for j in range(n_sub)
                     )
-                    for j in range(n_sub)
                 )
-                cag_ops = tuple(
-                    PreparedGatherShards(
-                        shard_sub, total[j * reduce_step:(j + 1) * reduce_step],
-                        runtime=rs_runtime, coordinator=coordinator, session=session,
-                        name=f"{prefix}.cag.{j}", concurrent=True,
+                cag_ops = (
+                    ag_parts
+                    if _roce(rs_runtime)
+                    else tuple(
+                        PreparedGatherShards(
+                            shard_sub, total[j * reduce_step:(j + 1) * reduce_step],
+                            runtime=rs_runtime, coordinator=coordinator, session=session,
+                            name=f"{prefix}.cag.{j}", concurrent=True,
+                        )
+                        for j in range(n_sub)
                     )
-                    for j in range(n_sub)
                 )
                 attn_plans = (
                     attention.all_plans()
@@ -870,13 +882,21 @@ class PreparedDecoder:
                     ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
                     for p in cag_ops
                 )
-                crs_sm = tuple(
-                    ConcurrentReduceScatter(p, workspace=workspace, session=session, parallel_plans=rs_parallel).functional(session=session)
-                    for p in rs_parts
+                crs_sm = (
+                    crs
+                    if _roce(rs_runtime)
+                    else tuple(
+                        ConcurrentReduceScatter(p, workspace=workspace, session=session, parallel_plans=rs_parallel).functional(session=session)
+                        for p in rs_parts
+                    )
                 )
-                cag_sm = tuple(
-                    ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
-                    for p in ag_parts
+                cag_sm = (
+                    cag
+                    if _roce(rs_runtime)
+                    else tuple(
+                        ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
+                        for p in ag_parts
+                    )
                 )
                 if isinstance(mlp, PreparedLatentMoE) and mlp.prefill_route_gather is not None and mlp.prefill_route_gather.concurrent is not None:
                     for item in mlp.prefill_route_gather.concurrent:

@@ -241,8 +241,8 @@ class PreparationConfig(BasePreparationConfig):
             if self.context_parallel and self.context_parallel_size != len(self.devices):
                 if not (len(self.devices) == 16 and self.context_parallel_size == 8):
                     raise ValueError("Kimi context parallelism across hosts must span every rank, or use DCP8 at TP16")
-            if self.row_shard_prefill:
-                raise ValueError("--row-shard-prefill requires GPUs on one host")
+            if self.row_shard_prefill and len(self.devices) != 16:
+                raise ValueError("--row-shard-prefill across hosts requires 16 hosts (TP16)")
             if self.tiered_moe_offload.enabled:
                 raise ValueError("--enable-offload requires GPUs on one host")
         request_capacity(self.max_active)

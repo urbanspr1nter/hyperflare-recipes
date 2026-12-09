@@ -1499,6 +1499,29 @@ class ConcurrentRowToColAllToAll(_ConcurrentAllToAll):
         _join_row_to_col_all_to_all(source, output, deps, dependency, self.stream_handle)
 
 
+@torch.library.custom_op("flare::roce_row_to_col_all_to_all", mutates_args=("output",))
+def _roce_row_to_col_all_to_all(source: torch.Tensor, output: torch.Tensor, handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.row_to_col_all_to_all(source, out=output, plan=owner.plan)
+
+
+@_roce_row_to_col_all_to_all.register_fake
+def _fake_roce_row_to_col_all_to_all(source, output, handle):
+    pass
+
+
+@torch.library.custom_op("flare::roce_row_to_col_all_to_all_dep", mutates_args=("output",))
+def _roce_row_to_col_all_to_all_dep(source: torch.Tensor, output: torch.Tensor,
+                                    dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.row_to_col_all_to_all(source, out=output, plan=owner.plan)
+
+
+@_roce_row_to_col_all_to_all_dep.register_fake
+def _fake_roce_row_to_col_all_to_all_dep(source, output, dependencies, handle):
+    pass
+
+
 class PreparedRowToColAllToAll:
     """Repartition BF16 row shards [st, world * c] into column shards [world * st, c]."""
 
@@ -1507,6 +1530,7 @@ class PreparedRowToColAllToAll:
 
         self.runtime, self.output = runtime, output
         self.pcie = False
+        self.roce = False
         self.concurrent_input = None
         self.single = runtime is None
         if runtime is None:
@@ -1514,15 +1538,24 @@ class PreparedRowToColAllToAll:
                 raise ValueError("a single-rank all-to-all copies its source into a matching output")
             return
         if not self.fits(runtime, source, output):
-            raise ValueError("row-to-column all-to-all requires contiguous BF16 matrices within island capacity")
-        from b12x.comm import pcie
+            raise ValueError("row-to-column all-to-all requires contiguous BF16 matrices within capacity")
+        if _island_row_shard(runtime):
+            from b12x.comm import pcie
 
-        self.pcie = True
-        self.plan = runtime.plan(source, operation="row_to_col_all_to_all", out=output)
-        ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
+            self.pcie = True
+            self.plan = runtime.plan(source, operation="row_to_col_all_to_all", out=output)
+            ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 
-        def prepare(state):
-            return pcie.owner_prepared_call(state, inp=source, out=output)
+            def prepare(state):
+                return pcie.owner_prepared_call(state, inp=source, out=output)
+        else:
+            self.roce = True
+            self.plan = _roce_plan(runtime, coordinator, "AllReduce.row_to_col_all_to_all")
+            ranks = tuple(dist.get_process_group_ranks(runtime.group))
+
+            def prepare(state):
+                return PreparedCall(run=lambda: state.row_to_col_all_to_all(source, out=output),
+                                    output=output, owners=(runtime, source, output))
 
         declare(session, (self.plan.request(name=name, prepare_call=prepare,
             collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
@@ -1532,7 +1565,7 @@ class PreparedRowToColAllToAll:
     @staticmethod
     def fits(runtime, source, output):
         """True when this runtime repartitions `source` [st, world * c] into `output` [world * st, c]."""
-        if (runtime is None or not _island_row_shard(runtime)
+        if (runtime is None or (not _island_row_shard(runtime) and not _roce(runtime))
                 or not hasattr(runtime, "should_row_to_col_all_to_all") or source.ndim != 2):
             return False
         st, full_c = source.shape
@@ -1558,10 +1591,16 @@ class PreparedRowToColAllToAll:
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         if self.single:
             output.copy_(source)
-        elif dependencies:
-            _pcie_row_to_col_all_to_all_dep(source, output, list(dependencies), self.handle)
+        elif self.pcie:
+            if dependencies:
+                _pcie_row_to_col_all_to_all_dep(source, output, list(dependencies), self.handle)
+            else:
+                _pcie_row_to_col_all_to_all(source, output, self.handle)
         else:
-            _pcie_row_to_col_all_to_all(source, output, self.handle)
+            if dependencies:
+                _roce_row_to_col_all_to_all_dep(source, output, list(dependencies), self.handle)
+            else:
+                _roce_row_to_col_all_to_all(source, output, self.handle)
         return output
 
 
