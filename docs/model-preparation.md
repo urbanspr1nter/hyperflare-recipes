@@ -1487,63 +1487,55 @@ and context parallelism spans every rank:
   request can see and a larger `--context` adds only closed gates to each sparse-attention layer.
   Each rank scores its share of the chunk's queries over the gathered index history, the ranks
   gather the selected positions, and attention addresses the gathered records in place.
-- Collectives do not overlap local work on the auxiliary stream. Pipelined prefill halves,
-  `--row-shard-prefill`, `--enable-offload`, a `--dcp-size` below the rank count, `--roce-ring` and
-  `--roce-chain` are rejected or unavailable.
+- Across sixteen hosts on two switches, hybrid switch-local context parallelism (`--dcp-size 8`)
+  binds DSA context collectives (`heads`, `candidates`, `selections`, `records`) to two 8-rank
+  switch-local RoCE communicators (`dcp8-0` and `dcp8-8`) so zero context traffic crosses the
+  inter-switch uplink. Pipelined two-half prefill overlap, decode/verify query overlap, prefill
+  history overlap, and `--row-shard-prefill` (using CuTe `row_to_col_all_to_all` and optional
+  Block-16 symmetric INT8 wire compression via `B12X_ROCE_FP8_WIRE=both`) are all supported over
+  RoCE. `--enable-offload`, `--roce-ring`, and `--roce-chain` remain unavailable across hosts.
 
-Fabric on DGX Sparks. A Spark reaches its switch port through two ConnectX-7 functions behind
-separate PCIe links. The transport gives every pair of ranks one rail when any rank offers one
-device, and routes it over the narrowest subnet the pair shares. Sixteen Sparks are qualified with the
-first function of every host in one subnet and the second functions of two groups of hosts in one
-subnet for each group, one host offering only its first function: pairs inside a group then use the
-second functions and pairs across groups the first, so each host's peers spread over both of its
-PCIe links. For the gathers of a 4096-row prefill chunk that layout takes 7, 4 and 6 ms where one
-function everywhere takes 25 to 59, 11 to 18 and 14 to 17 ms, and where both functions in common
-subnets, which the transport stripes as two rails, take 29 to 95, 15 to 27 and 21 to 26 ms; the
-reductions take 17 ms in all three.
+Fabric on DGX Sparks. Each Spark reaches its 100G switch port through two ConnectX-7 PCIe functions
+(Socket Direct). With the first function (`rocep1s0f0`) on a shared 16-node subnet across both
+switches and the second function (`roceP2p1s0f0`, MTU 9000) on a dedicated subnet per switch,
+`tp16` connects symmetrically at 1 rail per peer (intra-switch peers over `roceP2p1s0f0`,
+cross-switch peers over `rocep1s0f0` with 2-switch balanced pacing in `roce_proxy.c`), while
+switch-local `dcp8-0` and `dcp8-8` connect natively at 2 rails.
 
 A speculative draft must lie in the checkpoint directory as `dspark/` (or `dflash2/` for DFlash2),
 because peers read checkpoints only through rank zero. Pass that directory as `MODEL`: a directory of
 links to the snapshot's files beside the draft directory resolves to this recipe and keeps the
 snapshot's placement.
 
-Resources on DGX Sparks. A GB10 shares 121.7 GiB between the host and the GPU, and a rank holds 86 GiB of
-weights with `--online-mxfp8`. Every part of a prefill exchange is a launch in every captured graph: at
-`--max-concurrency 4 --speculative-token-capacity 32 --speculative-graph-budget 16`, 47 graphs hold
-391,000 nodes and 285 MB a rank, and a rank keeps about 1.5 GiB of host memory for them from capture on.
-During export rank zero also receives every peer's export manifest, 234 MB of JSON that lists every
-span of the peer's weights, and the payloads its cache lacks, three peers at a time: it enters that
-stage with 12 GiB available and keeps more than 10 GiB through it. Serving sizes its KV pages from the
-memory that remains. `flare run --memory-limit=-12G` on every rank leaves each host about 12 GiB and,
-with the sliding-window draft (`--speculative-method dspark`), 4,152 KV pages, 8.5 million KV tokens;
-the full-context preview draft keeps its own records in every page and leaves 3,100 pages.
+Resources on DGX Sparks. A GB10 shares 121.7 GiB between the host and the GPU, and a rank holds
+~92.8 GiB loaded with `--online-mxfp8 --online-mxfp8-scope all --draft-head-quantization nvfp4
+--markov-head-quantization fp8 --dcp-size 8 --row-shard-prefill`. During export rank zero receives
+every peer's export manifest and missing payloads three peers at a time, returning manifest memory
+between peers (`malloc_trim`) so it keeps more than 10 GiB available through the tail stage. Serving
+with `flare run --memory-limit=-12G --mtp-adaptive-verification-alpha 1.5` and the sliding-window
+draft (`--speculative-method dspark`) leaves ~12 GiB free per host and ~4.95M KV tokens (~4,830+
+pages of 1,024 tokens, ~240 prefix-cache snapshot slots).
 
-Qualification. Exercised on sixteen DGX Sparks (SM121) on two switches joined by an uplink, in the
-fabric layout above, with the complete checkpoint and a draft carried in `dspark/`: export with
-compiled forwards, default kernel tuning, `--max-concurrency 4 --speculative-token-capacity 32
---speculative-graph-budget 16 --online-mxfp8 --transfer-streams 1` (47 graphs, 38 forwards, 96 to 98
-minutes, 56 of them loading weights through rank zero), and manual serving with `flare run` on every
-host. Measured through the HTTP API with the recipe's default sampling and low reasoning effort, with
-the sliding-window draft (`--speculative-method dspark`): single-request decode of 22 to 34 tokens per
-second with 2.2 to 3.8 tokens per speculative round, 37 to 38 tokens per second across two requests
-and 40 to 42 across four, cold prefill of 486 to 546 tokens per second at 21,000 to 300,000 prompt
-tokens and of 422 over a prompt of 1,016,313 tokens, five of five planted facts retrieved from each of
-prompts of 30,095, 117,668, 299,772 and 1,016,313 tokens, 56, 57 and 58 of 60 questions of a GSM8K
-subset in three runs, and correct tool calls, JSON output, reasoning separation and three-image input. With the full-context preview draft the same build
-decodes 20 to 30 tokens per second with 1.9 to 2.9 tokens per round, 33 across two requests and 37
-across four, and prefills the same. The next token's top-20 log-probabilities differed between
-decode and prefill by at most 0.13 at 320 to 21,000 prompt tokens, within what two starts of one
-core differ by (0.13 to 0.16 for the first token after a cold prefill). A request's prefix-cache
-checkpoints each retain 16 to 19 KV pages beside the page per 2,048 tokens it fills, so these prompts
-with their checkpoints fill the pages, and the server evicts earlier checkpoints to continue. With one
-pipelined exchange for each reduction and gather of a prefill chunk, one-shot reductions of decode
-rows, one device a host for half the hosts and the preview draft, the same hosts prefilled 115 to 123
-tokens per second and decoded 18 to 24, from 171,000 graph nodes and 3,754 KV pages. Not exercised:
-DFlash2 drafts, prompt log-probabilities, and four and eight hosts with the complete checkpoint.
-A copy of the checkpoint reduced to its first eight decoder layers runs the same path on four and on
-sixteen Sparks in minutes, with either draft, and is how changes to this recipe are rehearsed; on
-sixteen it prefills 6,100 to 6,600 tokens per second and decodes 154, 212 across two requests and 358
-across four.
+Qualification. Exercised on sixteen DGX Sparks (SM121) on two switches joined by a 1×400G uplink,
+with the complete 93-layer checkpoint (`moonshotai/Kimi-K3.1-Pro`) and sliding-window DSpark draft:
+export with `B12X_ROCE_FP8_WIRE=both`, `--row-shard-prefill --dcp-size 8 --max-concurrency 4
+--speculative-token-capacity 32 --speculative-graph-budget 16 --online-mxfp8 --online-mxfp8-scope all
+--draft-head-quantization nvfp4 --markov-head-quantization fp8 --speculative-method dspark
+--transfer-streams 1` (~1h50m end-to-end), served with `B12X_ROCE_AG_BOUNCE=1` and
+`--mtp-adaptive-verification-alpha 1.5`. Measured through the HTTP API (`reasoning_effort: low`):
+
+- **Cold prefill:** `1,019 tok/s` at 30K (5/5 needle PASS), `982 tok/s` at 120K (5/5 PASS), and
+  `802 tok/s` at 1M (`1,035,525` tokens in `21.5 min`, 5/5 PASS) — up from `432 tok/s` (120K) and
+  `422 tok/s` (1M) on the initial serial DCP16 baseline, and `115–123 tok/s` before chunked prefill.
+- **Decode:** `26.4` prose / `34.0` code / `39.1` JSON tokens/s at concurrency 1, and `52.7 tok/s`
+  aggregate at concurrency 4.
+- **Quality & features:** `58/60 (96.7%)` GSM8K (exact match to lossless BF16 baseline), 6/6 feature
+  checks PASS, decode-vs-prefill top-20 logprob max diff `0.126` (20/20 shared tokens at 300/3K/20K),
+  and 6-turn 24-image vision recall 6/6 PASS with ~2.4s/turn incremental prefix caching.
+
+Not exercised: DFlash2 drafts, prompt log-probabilities, and four and eight hosts with the complete
+checkpoint. An eight-layer reduced copy of the checkpoint rehearses the same path on sixteen Sparks
+in ~11 minutes.
 `tests/components/test_remote_history_roce_cuda.py` checks the gathered history, query heads,
 routed-expert pairs and both head exchanges on two to sixteen hosts,
 `tests/components/test_head_exchange_roce_cuda.py` compares the head exchanges at decode sizes, and
